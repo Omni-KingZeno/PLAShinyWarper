@@ -1,0 +1,760 @@
+using System.Buffers.Binary;
+using NHSE.Injection;
+using PermuteMMO.Lib;
+using PKHeX.Core;
+
+namespace PLAShinyWarper.Core;
+
+public sealed class PLAConnection
+{
+    private readonly SysBot _wifi = new();
+    private readonly USBBot _usb = new();
+    private readonly SemaphoreSlim _ioLock = new(1, 1);
+
+    private ulong _cachedMainBase;
+    public bool IsConnected => _usb.Connected || _wifi.Connected;
+    public bool IsUsb => _usb.Connected;
+    public bool HasSyncedTrainer { get; private set; }
+    public bool HasShinyCharm { get; private set; }
+    public int PerfectDexCount { get; private set; }
+    public int CompleteDexCount { get; private set; }
+    public string ConnectionLabel => _usb.Connected ? "USB" : _wifi.Connected ? $"Wi-Fi ({_wifi.IP})" : "Disconnected";
+
+    private IRAMReadWriter ActiveRW => _usb.Connected ? _usb : _wifi;
+
+    public async Task ConnectWifiAsync(string ip, int port = 6000)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (_usb.Connected) _usb.Disconnect();
+                if (_wifi.Connected) _wifi.Disconnect();
+                _wifi.Connect(ip.Trim(), port);
+                _cachedMainBase = 0;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task ConnectUsbAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (_wifi.Connected) _wifi.Disconnect();
+                if (_usb.Connected) _usb.Disconnect();
+                _usb.Connect();
+                _cachedMainBase = 0;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task DisconnectAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                try { if (_wifi.Connected) _wifi.Disconnect(); } catch { }
+                try { if (_usb.Connected) _usb.Disconnect(); } catch { }
+                _cachedMainBase = 0;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private void EnsureConnected()
+    {
+        if (!IsConnected)
+            throw new InvalidOperationException("Not connected to Switch. Connect via Wi-Fi or USB first.");
+    }
+
+    private ulong ResolvePointerUnlocked(long[] jumps, string usbExpr, long finalAdd = 0)
+    {
+        if (_usb.Connected)
+            return PointerUtil.GetPointerAddressFromExpression(_usb, usbExpr);
+
+        ulong addr = _wifi.FollowMainPointer(jumps);
+        if (addr == 0)
+            return 0;
+        return finalAdd == 0 ? addr : (ulong)((long)addr + finalAdd);
+    }
+
+    private ulong ResolveAllJumpsUnlocked(long[] jumps)
+    {
+        return _usb.Connected
+            ? _usb.FollowMainPointer(jumps)
+            : _wifi.FollowMainPointer(jumps);
+    }
+
+    private ulong GetMainBaseUnlocked()
+    {
+        if (_cachedMainBase != 0)
+            return _cachedMainBase;
+        _cachedMainBase = _usb.Connected ? _usb.GetMainNsoBase() : _wifi.GetMainNsoBase();
+        return _cachedMainBase;
+    }
+
+    public async Task<Vector3> GetPlayerPosAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong addr = ResolvePointerUnlocked(PLAOffsets.PlayerCoordJumps, PLAOffsets.PlayerCoordExpr, PLAOffsets.PlayerCoordFinal);
+                if (addr == 0)
+                    throw new InvalidOperationException("Player coordinate pointer resolved to 0. Load into the game world.");
+                byte[] b = ActiveRW.ReadBytes(addr, 12, RWMethod.Absolute);
+                if (b.Length < 12)
+                    throw new InvalidOperationException("Short read for player position.");
+                return new Vector3(
+                    BitConverter.ToSingle(b, 0),
+                    BitConverter.ToSingle(b, 4),
+                    BitConverter.ToSingle(b, 8));
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task SetPlayerPosAsync(float x, float y, float z)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong addr = ResolvePointerUnlocked(PLAOffsets.PlayerCoordJumps, PLAOffsets.PlayerCoordExpr, PLAOffsets.PlayerCoordFinal);
+                if (addr == 0)
+                    throw new InvalidOperationException("Player coordinate pointer resolved to 0. Load into the game world.");
+                byte[] buf = new byte[12];
+                Buffer.BlockCopy(BitConverter.GetBytes(x), 0, buf, 0, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(y), 0, buf, 4, 4);
+                Buffer.BlockCopy(BitConverter.GetBytes(z), 0, buf, 8, 4);
+                ActiveRW.WriteBytes(buf, addr, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public Task SetPlayerPosAsync(Vector3 pos, float yOffset = 0f) => SetPlayerPosAsync(pos.x, pos.y + yOffset, pos.z);
+
+    public async Task MovePlayerAsync(float dx, float dz)
+    {
+        var cur = await GetPlayerPosAsync().ConfigureAwait(false);
+        await SetPlayerPosAsync(cur.x + dx, cur.y, cur.z + dz).ConfigureAwait(false);
+    }
+
+    public async Task<(WeatherType Weather, bool IsForced)> GetWeatherAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong weatherBase = ResolvePointerUnlocked(PLAOffsets.WeatherJumps, PLAOffsets.WeatherExpr);
+                if (weatherBase == 0)
+                    throw new InvalidOperationException("Weather pointer resolved to 0. Load into the game world.");
+                byte[] bytes = ActiveRW.ReadBytes(weatherBase + 0xB4, 16, RWMethod.Absolute);
+                int b4 = BitConverter.ToInt32(bytes, 0);
+                int b8 = BitConverter.ToInt32(bytes, 4);
+                int bc = BitConverter.ToInt32(bytes, 8);
+                int c0 = BitConverter.ToInt32(bytes, 12);
+                int active = c0 != 0 ? c0 : bc != 0 ? bc : b8 != 0 ? b8 : b4;
+                return ((WeatherType)active, c0 != 0);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task SetWeatherAsync(WeatherType weather)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong weatherBase = ResolvePointerUnlocked(PLAOffsets.WeatherJumps, PLAOffsets.WeatherExpr);
+                if (weatherBase == 0)
+                    throw new InvalidOperationException("Weather pointer resolved to 0. Load into the game world.");
+                ActiveRW.WriteBytes(BitConverter.GetBytes((int)weather), weatherBase + 0xC0, RWMethod.Absolute);
+                ActiveRW.WriteBytes(BitConverter.GetBytes(1), weatherBase + 0x16C, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<GameTime> GetTimeAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong timeAddr = ResolvePointerUnlocked(PLAOffsets.TimeJumps, PLAOffsets.TimeExpr, PLAOffsets.TimeFinal);
+                if (timeAddr == 0)
+                    timeAddr = ResolvePointerUnlocked(PLAOffsets.TimeFallbackJumps, PLAOffsets.TimeFallbackExpr, PLAOffsets.TimeFinal);
+                if (timeAddr == 0)
+                    throw new InvalidOperationException("Time pointer resolved to 0. Load into the game world.");
+                byte[] bytes = ActiveRW.ReadBytes(timeAddr, 12, RWMethod.Absolute);
+                double totalMinutes = BitConverter.ToDouble(bytes, 0);
+                double normalized = totalMinutes % 1440.0;
+                if (normalized < 0)
+                    normalized += 1440.0;
+
+                int totalSeconds = (int)Math.Floor(normalized * 60.0 + 1e-6) % 86400;
+                return new GameTime
+                {
+                    Hour = totalSeconds / 3600,
+                    Minute = (totalSeconds % 3600) / 60,
+                    Second = totalSeconds % 60,
+                    TotalMinutes = normalized,
+                };
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task SetTimeAsync(int hour, int minute, int second)
+    {
+        hour = Math.Clamp(hour, 0, 23);
+        minute = Math.Clamp(minute, 0, 59);
+        second = Math.Clamp(second, 0, 59);
+        double totalMinutes = (hour * 60.0) + minute + (second / 60.0);
+        byte[] bytes = new byte[12];
+        Buffer.BlockCopy(BitConverter.GetBytes(totalMinutes), 0, bytes, 0, 8);
+        Buffer.BlockCopy(BitConverter.GetBytes(hour), 0, bytes, 8, 4);
+
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong timeAddr = ResolvePointerUnlocked(PLAOffsets.TimeJumps, PLAOffsets.TimeExpr, PLAOffsets.TimeFinal);
+                if (timeAddr == 0)
+                    timeAddr = ResolvePointerUnlocked(PLAOffsets.TimeFallbackJumps, PLAOffsets.TimeFallbackExpr, PLAOffsets.TimeFinal);
+                if (timeAddr == 0)
+                    throw new InvalidOperationException("Time pointer resolved to 0. Load into the game world.");
+                ActiveRW.WriteBytes(bytes, timeAddr, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<bool> IsOnOverworldAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                if (!IsConnected)
+                    return false;
+                ulong addr = ResolvePointerUnlocked(PLAOffsets.OverworldJumps, PLAOffsets.OverworldExpr, PLAOffsets.OverworldFinal);
+                if (addr == 0)
+                    return false;
+                byte[] b = ActiveRW.ReadBytes(addr, 1, RWMethod.Absolute);
+                return b.Length >= 1 && b[0] == 1;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<(bool HasCharm, int CompleteCount, int PerfectCount)> SyncTrainerSaveDataAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+
+                // Read Pokedex block (0x02168706) straight into PermuteMMO.Lib.SaveFileParameter
+                ulong dexAddr = ResolvePointerUnlocked(PLAOffsets.PokedexJumps, PLAOffsets.PokedexExpr, PLAOffsets.PokedexOffset);
+                if (dexAddr == 0)
+                    throw new InvalidOperationException("Pokédex pointer resolved to 0.");
+
+                byte[] dexBytes = ActiveRW.ReadBytes(dexAddr, PLAOffsets.PokedexSize, RWMethod.Absolute);
+                var backing = SaveFileParameter.BackingArray.Span;
+                int copyLen = Math.Min(dexBytes.Length, backing.Length);
+                dexBytes.AsSpan(0, copyLen).CopyTo(backing);
+
+                // Read Key Items pouch to detect Shiny Charm (item ID 632)
+                bool hasCharm = false;
+                ulong keyItemsAddr = ResolvePointerUnlocked(PLAOffsets.KeyItemsJumps, PLAOffsets.KeyItemsExpr, PLAOffsets.KeyItemsOffset);
+                if (keyItemsAddr != 0)
+                {
+                    byte[] keyBytes = ActiveRW.ReadBytes(keyItemsAddr, PLAOffsets.KeyItemsSize, RWMethod.Absolute);
+                    for (int i = 0; i + 4 <= keyBytes.Length; i += 4)
+                    {
+                        ushort itemId = BinaryPrimitives.ReadUInt16LittleEndian(keyBytes.AsSpan(i));
+                        ushort qty = BinaryPrimitives.ReadUInt16LittleEndian(keyBytes.AsSpan(i + 2));
+                        if (itemId == PLAOffsets.ShinyCharmItemId && qty > 0)
+                        {
+                            hasCharm = true;
+                            break;
+                        }
+                    }
+                }
+
+                SaveFileParameter.HasCharm = hasCharm;
+                SaveFileParameter.UseSaveFileShinyRolls = true;
+
+                int complete = 0, perfect = 0;
+                var dex = SaveFileParameter.Pokedex;
+                for (ushort s = 1; s <= 905; s++)
+                {
+                    try
+                    {
+                        if (dex.IsPerfect(s))
+                        {
+                            perfect++;
+                            complete++;
+                        }
+                        else if (dex.IsComplete(s))
+                        {
+                            complete++;
+                        }
+                    }
+                    catch { }
+                }
+
+                HasSyncedTrainer = true;
+                HasShinyCharm = hasCharm;
+                CompleteDexCount = complete;
+                PerfectDexCount = perfect;
+                return (hasCharm, complete, perfect);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<byte[]> ReadMassOutbreakBlockAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong blk = ResolvePointerUnlocked(PLAOffsets.OutbreakBlockJumps, PLAOffsets.OutbreakBlockExpr);
+                if (blk == 0)
+                    throw new InvalidOperationException("Outbreak block pointer resolved to 0.");
+                return ActiveRW.ReadBytes(blk + PLAOffsets.MassOutbreakOffset, PLAOffsets.MassOutbreakSize, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<byte[]> ReadMassiveMassOutbreakBlockAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong blk = ResolvePointerUnlocked(PLAOffsets.OutbreakBlockJumps, PLAOffsets.OutbreakBlockExpr);
+                if (blk == 0)
+                    throw new InvalidOperationException("Outbreak block pointer resolved to 0.");
+                return ActiveRW.ReadBytes(blk + PLAOffsets.MassiveOutbreakOffset, PLAOffsets.MassiveOutbreakSize, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<(ulong BaseAddr, byte[] Data)> ReadSpawnerTableRawAsync(int maxGroups = 480)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong baseAddr = ResolvePointerUnlocked(PLAOffsets.SpawnerTableJumps, PLAOffsets.SpawnerTableExpr);
+                if (baseAddr == 0)
+                    throw new InvalidOperationException("Spawner table pointer resolved to 0.");
+
+                byte[] sizeBytes = ActiveRW.ReadBytes(baseAddr + 0x18, 4, RWMethod.Absolute);
+                uint rawSize = sizeBytes.Length >= 4 ? BitConverter.ToUInt32(sizeBytes, 0) : 0;
+                int bytesToRead = maxGroups * PLAOffsets.SpawnerStride;
+                if (rawSize > 0)
+                {
+                    int available = (int)Math.Min(rawSize, (uint)bytesToRead);
+                    if (available >= PLAOffsets.SpawnerStride)
+                        bytesToRead = available;
+                }
+
+                byte[] data = ActiveRW.ReadBytes(baseAddr + PLAOffsets.SpawnerHeaderOffset, bytesToRead, RWMethod.Absolute);
+                return (baseAddr, data);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<ulong> ReadSpawnerGeneratorSeedAsync(int groupId)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong baseAddr = ResolvePointerUnlocked(PLAOffsets.SpawnerTableJumps, PLAOffsets.SpawnerTableExpr);
+                if (baseAddr == 0)
+                    return 0UL;
+                ulong addr = baseAddr + (ulong)(PLAOffsets.SpawnerHeaderOffset + groupId * PLAOffsets.SpawnerStride + 0x20);
+                byte[] bytes = ActiveRW.ReadBytes(addr, 8, RWMethod.Absolute);
+                return bytes.Length >= 8 ? BitConverter.ToUInt64(bytes, 0) : 0UL;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<ulong> ReadDistortionSeedAsync(HisuiArea area, int slotIndex)
+    {
+        var (_, baseOff, _, _) = PLAOffsets.GetDistortionInfo(area);
+        long[] jumps = [0x42CC4D8, 0xC0, 0x1C0, baseOff + slotIndex * 0x8, 0x18, 0x430];
+
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong addr = ResolveAllJumpsUnlocked(jumps);
+                if (addr == 0)
+                    return 0UL;
+                byte[] bytes = ActiveRW.ReadBytes(addr + 0xC0, 8, RWMethod.Absolute);
+                if (bytes.Length < 8)
+                    return 0UL;
+                ulong genSeed = BitConverter.ToUInt64(bytes, 0);
+                return genSeed == 0 ? 0UL : unchecked(genSeed - PLAOffsets.GroupSeedSubConst);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<List<BattleWildEntry>> ReadBattleWildsAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                var list = new List<BattleWildEntry>();
+
+                int partyCount = 0;
+                ulong partyAddr = ResolvePointerUnlocked(PLAOffsets.PartyJumps, PLAOffsets.PartyExpr);
+                if (partyAddr != 0)
+                {
+                    byte[] pc = ActiveRW.ReadBytes(partyAddr + 0x88, 1, RWMethod.Absolute);
+                    if (pc.Length >= 1)
+                        partyCount = pc[0];
+                }
+
+                ulong wildBase = ResolvePointerUnlocked(PLAOffsets.WildBattleJumps, PLAOffsets.WildBattleExpr);
+                if (wildBase == 0)
+                    return list;
+
+                byte[] totalBytes = ActiveRW.ReadBytes(wildBase + 0x1A0, 1, RWMethod.Absolute);
+                int total = totalBytes.Length >= 1 ? totalBytes[0] : 0;
+                int wildCount = Math.Clamp(total - partyCount, 0, 16);
+
+                for (int i = 0; i < wildCount; i++)
+                {
+                    ulong ptr = DerefUnlocked(wildBase + (ulong)(0xB0 + 8 * (i + partyCount)));
+                    if (ptr == 0) continue;
+                    ptr = DerefUnlocked(ptr + 0x70);
+                    if (ptr == 0) continue;
+                    ptr = DerefUnlocked(ptr + 0x60);
+                    if (ptr == 0) continue;
+                    ptr = DerefUnlocked(ptr + 0x98);
+                    if (ptr == 0) continue;
+
+                    byte[] raw = ActiveRW.ReadBytes(ptr + 0x10, PLAOffsets.Pa8Size, RWMethod.Absolute);
+                    if (raw.Length < PLAOffsets.Pa8Size) continue;
+                    var pk = new PA8(raw);
+                    if (pk.Species == 0 || !pk.Valid) continue;
+                    list.Add(new BattleWildEntry { SlotIndex = i + 1, Entity = pk });
+                }
+
+                return list;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    private ulong DerefUnlocked(ulong addr)
+    {
+        byte[] b = ActiveRW.ReadBytes(addr, 8, RWMethod.Absolute);
+        return b.Length >= 8 ? BitConverter.ToUInt64(b, 0) : 0UL;
+    }
+
+    public async Task<List<PA8>> ReadBoxRangeAsync(int boxIndex, int startSlot, int count)
+    {
+        boxIndex = Math.Clamp(boxIndex, 0, PLAOffsets.BoxCount - 1);
+        startSlot = Math.Clamp(startSlot, 0, PLAOffsets.BoxSlots - 1);
+        count = Math.Clamp(count, 1, PLAOffsets.BoxSlots - startSlot);
+
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong boxStart = ResolvePointerUnlocked(PLAOffsets.BoxStartJumps, PLAOffsets.BoxStartExpr, PLAOffsets.BoxStartOffset);
+                if (boxStart == 0)
+                    throw new InvalidOperationException("Box pointer resolved to 0.");
+
+                var result = new List<PA8>();
+                for (int i = 0; i < count; i++)
+                {
+                    int absSlot = boxIndex * PLAOffsets.BoxSlots + startSlot + i;
+                    ulong slotAddr = boxStart + (ulong)(absSlot * PLAOffsets.Pa8Size);
+                    byte[] raw = ActiveRW.ReadBytes(slotAddr, PLAOffsets.Pa8Size, RWMethod.Absolute);
+                    if (raw.Length < PLAOffsets.Pa8Size) continue;
+                    var pk = new PA8(raw);
+                    if (pk.Species > 0 && pk.ChecksumValid)
+                        result.Add(pk);
+                }
+                return result;
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task SetInvincibleAsync(bool enable)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong mainBase = GetMainBaseUnlocked();
+                if (mainBase == 0)
+                    throw new InvalidOperationException("Failed to read main NSO base address.");
+                byte[] insn = BitConverter.GetBytes(enable ? PLAOffsets.InvinciblePatch : PLAOffsets.InvincibleOriginal);
+                ActiveRW.WriteBytes(insn, mainBase + PLAOffsets.InvincibleTrainer1Offset, RWMethod.Absolute);
+                ActiveRW.WriteBytes(insn, mainBase + PLAOffsets.InvincibleTrainer2Offset, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task TriggerDistortionAsync(CancellationToken ct = default)
+    {
+        ulong mainBase;
+        await _ioLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            mainBase = await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong mb = GetMainBaseUnlocked();
+                if (mb == 0)
+                    throw new InvalidOperationException("Failed to read main NSO base address.");
+                ActiveRW.WriteBytes(BitConverter.GetBytes(PLAOffsets.ActivateDistortionPatch), mb + PLAOffsets.ActivateDistortionCodeOffset, RWMethod.Absolute);
+                return mb;
+            }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+
+        await Task.Delay(500, ct).ConfigureAwait(false);
+
+        await _ioLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (IsConnected && mainBase != 0)
+                    ActiveRW.WriteBytes(BitConverter.GetBytes(PLAOffsets.ActivateDistortionOriginal), mainBase + PLAOffsets.ActivateDistortionCodeOffset, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task ClickAsync(SwitchButton button, int delayAfterMs = 0, CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                EnsureConnected();
+                ActiveRW.SendBytes(SwitchCommand.Click(button, crlf: !_usb.Connected));
+            }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+        if (delayAfterMs > 0)
+            await Task.Delay(delayAfterMs, ct).ConfigureAwait(false);
+    }
+
+    public async Task SetStickAsync(SwitchStick stick, int x, int y, int durationMs = 0, CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                EnsureConnected();
+                ActiveRW.SendBytes(SwitchCommand.SetStick(stick, x, y, crlf: !_usb.Connected));
+            }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+        if (durationMs > 0)
+        {
+            await Task.Delay(durationMs, ct).ConfigureAwait(false);
+            await ResetStickAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    public async Task ResetStickAsync(CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (!IsConnected) return;
+                ActiveRW.SendBytes(SwitchCommand.ResetStick(SwitchStick.LEFT, crlf: !_usb.Connected));
+                ActiveRW.SendBytes(SwitchCommand.ResetStick(SwitchStick.RIGHT, crlf: !_usb.Connected));
+            }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task DetachControllerAsync()
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (IsConnected)
+                    ActiveRW.SendBytes(SwitchCommand.DetachController(crlf: !_usb.Connected));
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task CloseAndRestartGameAsync(Action<string>? log, CancellationToken ct)
+    {
+        log?.Invoke("Closing game...");
+        await ClickAsync(SwitchButton.HOME, 1500, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.X, 1000, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.A, 3500, ct).ConfigureAwait(false);
+
+        log?.Invoke("Relaunching game...");
+        await ClickAsync(SwitchButton.A, 1500, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.A, 1500, ct).ConfigureAwait(false);
+
+        // Wait for title screen load then mash A until overworld
+        await Task.Delay(12_000, ct).ConfigureAwait(false);
+        int safety = 0;
+        while (!ct.IsCancellationRequested && safety < 60)
+        {
+            if (await IsOnOverworldAsync().ConfigureAwait(false))
+            {
+                await Task.Delay(1500, ct).ConfigureAwait(false);
+                if (await IsOnOverworldAsync().ConfigureAwait(false))
+                {
+                    log?.Invoke("Back on overworld.");
+                    return;
+                }
+            }
+            await ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+            safety++;
+        }
+    }
+}
+
