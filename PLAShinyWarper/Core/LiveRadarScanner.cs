@@ -6,12 +6,37 @@ namespace PLAShinyWarper.Core;
 
 public static class LiveRadarScanner
 {
+    private static Dictionary<ulong, string>? _multiHashLabels;
+
+    private static Dictionary<ulong, string> GetMultiHashLabels()
+    {
+        if (_multiHashLabels is not null)
+            return _multiHashLabels;
+        var map = new Dictionary<ulong, string>();
+        foreach (var preset in MultiSpawnerPermuter.Presets)
+        {
+            foreach (var h in preset.KnownHashes)
+                map.TryAdd(h, preset.Name);
+        }
+        _multiHashLabels = map;
+        return map;
+    }
+
+    private static bool IsValidCoord(float x, float y, float z)
+    {
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
+            return false;
+        if (x < -100 || x > 1500 || z < -100 || z > 1500 || y < -200 || y > 1500)
+            return false;
+        return MathF.Abs(x) >= 0.01f || MathF.Abs(z) >= 0.01f;
+    }
+
     public static async Task<List<LiveSpawnEntry>> ScanAreaSpawnersAsync(
         PLAConnection conn,
         HisuiArea area,
         bool computeLookahead = false,
         int maxLookahead = 120,
-        int maxGroups = 480,
+        int maxGroups = AreaSpawnerSet8a.EntryCount,
         CancellationToken ct = default)
     {
         var (_, raw) = await conn.ReadSpawnerTableRawAsync(maxGroups).ConfigureAwait(false);
@@ -27,99 +52,142 @@ public static class LiveRadarScanner
     {
         var entries = new List<LiveSpawnEntry>();
         var alphas = PLAOffsets.GetStaticAlphas(area);
-        int groupCount = raw.Length / PLAOffsets.SpawnerStride;
+        var multiLabels = GetMultiHashLabels();
+        int groupCount = raw.Length / Spawner8a.SIZE;
 
         for (int g = 0; g < groupCount; g++)
         {
             ct.ThrowIfCancellationRequested();
-            int baseOff = g * PLAOffsets.SpawnerStride;
-            var span = raw.AsSpan(baseOff, PLAOffsets.SpawnerStride);
-
-            ulong genSeed = BinaryPrimitives.ReadUInt64LittleEndian(span[0x20..]);
-            if (genSeed == 0)
-                continue;
-
-            float x = BinaryPrimitives.ReadSingleLittleEndian(span[0x00..]);
-            float y = BinaryPrimitives.ReadSingleLittleEndian(span[0x04..]);
-            float z = BinaryPrimitives.ReadSingleLittleEndian(span[0x08..]);
-            if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z))
-                continue;
-            if (x < -100 || x > 1500 || z < -100 || z > 1500 || y < -200 || y > 1500)
-                continue;
-            if (MathF.Abs(x) < 0.01f && MathF.Abs(z) < 0.01f)
-                continue;
-
-            ulong mmoSeed = BinaryPrimitives.ReadUInt64LittleEndian(span[0x408..]);
-            ulong spawnerHash = BinaryPrimitives.ReadUInt64LittleEndian(span[0x410..]);
-            ulong groupSeed = unchecked(genSeed - PLAOffsets.GroupSeedSubConst);
+            int baseOff = g * Spawner8a.SIZE;
+            var span = raw.AsSpan(baseOff, Spawner8a.SIZE);
+            var spawner = new Spawner8a(span);
+            var meta = spawner.Meta;
 
             string category = "Regular";
-            string label = $"Group #{g}";
+            string baseLabel = $"Group #{g}";
             ushort species = 0;
             bool guaranteedAlpha = false;
             int guaranteedIVs = 0;
 
-            if (PLAOffsets.KnownLegendHashes.TryGetValue(spawnerHash, out var legendName))
+            if (PLAOffsets.KnownLegendHashes.TryGetValue(meta.SpawnerHash, out var legendName))
             {
                 category = "Legend";
-                label = legendName;
+                baseLabel = legendName;
                 guaranteedIVs = legendName.StartsWith("Phione", StringComparison.OrdinalIgnoreCase) ? 0 : 3;
                 species = ResolveSpeciesByName(legendName.Split(' ')[0]);
             }
             else if (g < alphas.Length)
             {
                 category = "StaticAlpha";
-                label = $"α-{alphas[g]}";
+                baseLabel = $"α-{alphas[g]}";
                 guaranteedAlpha = true;
                 guaranteedIVs = 3;
                 species = ResolveSpeciesByName(alphas[g]);
             }
-            else if (mmoSeed != 0)
+            else if (meta.IsOutbreak)
             {
                 category = "Outbreak";
-                label = $"Outbreak Group #{g}";
+                baseLabel = $"Outbreak Group #{g}";
+            }
+            else if (multiLabels.TryGetValue(meta.SpawnerHash, out var presetName))
+            {
+                baseLabel = $"Multi: {presetName} (#{g})";
             }
 
-            int rolls = category == "Legend"
-                ? 1
-                : species != 0
-                    ? RngUtil.GetShinyRollsForSpecies(species, category == "Outbreak" ? SpawnType.MMO : SpawnType.Regular)
-                    : (SaveFileParameter.HasCharm ? 4 : 1);
+            ulong slot0GenSeed = spawner[0].GenerateSeed;
+            ulong origGroupSeed = slot0GenSeed != 0 ? spawner.ComputeGroupSeed() : meta.GroupSeed;
+            bool isOrig = slot0GenSeed != 0 && spawner.IsOriginalSeed(origGroupSeed);
+            ulong displayGroupSeed = isOrig ? origGroupSeed : (meta.GroupSeed != 0 ? meta.GroupSeed : origGroupSeed);
 
-            int genderRatio = species != 0 ? PersonalTable.LA.GetFormEntry(species, 0).Gender : 127;
-            var roll = RngUtil.PeekSpawnerFirstRoll(groupSeed, rolls, guaranteedIVs, genderRatio);
+            var e0 = spawner[0];
+            Vector3 fallbackCoords = IsValidCoord(e0.Coordinate_00, e0.Coordinate_04, e0.Coordinate_08)
+                ? new Vector3(e0.Coordinate_00, e0.Coordinate_04, e0.Coordinate_08)
+                : new Vector3(0, 0, 0);
 
-            int nextShiny = -1;
-            if (computeLookahead && category != "Legend")
-                nextShiny = RngUtil.FindNextShinyAdvance(groupSeed, rolls, guaranteedIVs, maxLookahead, genderRatio);
-
-            entries.Add(new LiveSpawnEntry
+            bool emittedForGroup = false;
+            for (int s = 0; s < Spawner8a.EntryCount; s++)
             {
-                GroupId = g,
-                SpawnerHash = spawnerHash,
-                GeneratorSeed = genSeed,
-                GroupSeed = groupSeed,
-                MmoSeed = mmoSeed,
-                Position = new Vector3(x, y, z),
-                Label = label,
-                Category = category,
-                Species = species,
-                SpeciesName = species != 0 ? SpeciesName.GetSpeciesName(species, 2) : label,
-                IsShiny = category != "Legend" && roll.IsShiny,
-                IsSquareShiny = category != "Legend" && roll.IsSquareShiny,
-                IsAlpha = guaranteedAlpha,
-                EC = roll.EC,
-                PID = roll.PID,
-                ShinyXor = roll.ShinyXor,
-                RollCountUsed = roll.RollCountUsed,
-                RollCountAllowed = roll.RollCountAllowed,
-                IVs = roll.IVs,
-                NatureName = RngUtil.GetNatureName(roll.Nature),
-                Ability = roll.Ability,
-                Gender = roll.Gender,
-                NextShinyAdvance = nextShiny,
-                Extra = mmoSeed != 0 ? $"MMO Seed: {mmoSeed:X16}" : $"Hash: {spawnerHash:X16}",
-            });
+                var slot = spawner[s];
+                if (slot.IsEmpty != 0 || slot.IsDead != 0 || slot.GenerateSeed == 0)
+                    continue;
+
+                Vector3 pos = IsValidCoord(slot.Coordinate_00, slot.Coordinate_04, slot.Coordinate_08)
+                    ? new Vector3(slot.Coordinate_00, slot.Coordinate_04, slot.Coordinate_08)
+                    : fallbackCoords;
+
+                var spawnType = category == "Outbreak" ? SpawnType.MMO : SpawnType.Regular;
+                int rolls;
+                bool usedSeenRolls = false;
+                if (category == "Legend")
+                {
+                    rolls = 1;
+                }
+                else if (slot.IsSeen != 0 && slot.FixedShinyRolls > 0)
+                {
+                    rolls = slot.FixedShinyRolls;
+                    usedSeenRolls = true;
+                }
+                else if (species != 0)
+                {
+                    rolls = RngUtil.GetShinyRollsForSpecies(species, spawnType);
+                }
+                else
+                {
+                    rolls = RngUtil.GetMaxPossibleRolls(spawnType);
+                }
+
+                var slotRng = new Xoroshiro128Plus(slot.GenerateSeed);
+                _ = slotRng.Next();
+                ulong fixedSeed = slotRng.Next();
+                int genderRatio = species != 0 ? PersonalTable.LA.GetFormEntry(species, 0).Gender : 127;
+                var roll = RngUtil.GenerateFixed(fixedSeed, rolls, guaranteedIVs, genderRatio);
+
+                int nextShiny = -1;
+                if (!emittedForGroup && computeLookahead && category != "Legend")
+                {
+                    ulong lookaheadSeed = meta.GroupSeed != 0 ? meta.GroupSeed : displayGroupSeed;
+                    nextShiny = RngUtil.FindNextShinyAdvance(lookaheadSeed, rolls, guaranteedIVs, maxLookahead, genderRatio);
+                }
+                emittedForGroup = true;
+
+                string label = spawner.Count > 1 || s > 0 ? $"{baseLabel} [Slot {s + 1}]" : baseLabel;
+                bool isShiny = category != "Legend" && roll.IsShiny;
+                bool isSquareShiny = category != "Legend" && roll.IsSquareShiny;
+                int baseUnseenRolls = SaveFileParameter.HasCharm ? 4 : 1;
+                string extra = usedSeenRolls
+                    ? $"Seen (Rolls:{rolls}) | Hash: {meta.SpawnerHash:X16}"
+                    : (isShiny && species == 0 && roll.RollCountUsed > baseUnseenRolls)
+                        ? $"Needs Lv10/Perf (Roll {roll.RollCountUsed}/{rolls}) | Hash: {meta.SpawnerHash:X16}"
+                        : $"Hash: {meta.SpawnerHash:X16}";
+
+                entries.Add(new LiveSpawnEntry
+                {
+                    GroupId = g,
+                    SpawnerHash = meta.SpawnerHash,
+                    GeneratorSeed = slot.GenerateSeed,
+                    GroupSeed = displayGroupSeed,
+                    MmoSeed = meta.GroupSeed,
+                    Position = pos,
+                    Label = label,
+                    Category = category,
+                    Species = species,
+                    SpeciesName = species != 0 ? SpeciesName.GetSpeciesName(species, 2) : label,
+                    IsShiny = isShiny,
+                    IsSquareShiny = isSquareShiny,
+                    IsAlpha = guaranteedAlpha,
+                    EC = roll.EC,
+                    PID = roll.PID,
+                    ShinyXor = roll.ShinyXor,
+                    RollCountUsed = roll.RollCountUsed,
+                    RollCountAllowed = roll.RollCountAllowed,
+                    IVs = roll.IVs,
+                    NatureName = RngUtil.GetNatureName(roll.Nature),
+                    Ability = roll.Ability,
+                    Gender = roll.Gender,
+                    NextShinyAdvance = nextShiny,
+                    Extra = extra,
+                });
+            }
         }
 
         return entries;
@@ -189,6 +257,147 @@ public static class LiveRadarScanner
         }
 
         return list;
+    }
+
+    public sealed class StaticAlphaMatch
+    {
+        public int GroupId { get; init; }
+        public ushort Species { get; init; }
+        public string SpeciesName { get; init; } = "";
+        public string Label { get; init; } = "";
+        public int Advance { get; init; }
+        public ulong GroupSeed { get; init; }
+        public Vector3 Position { get; init; }
+        public FixedRollResult Roll { get; init; }
+        public string ShinyTag => Roll.IsSquareShiny ? "■" : Roll.IsShiny ? "★" : "";
+        public string IVString => string.Join("/", Roll.IVs);
+        public string NatureName => RngUtil.GetNatureName(Roll.Nature);
+    }
+
+    public sealed record StaticAlphaScanSummary(int TotalAlphas, int CheckedAlphas, int ActiveSeeds, List<StaticAlphaMatch> Matches);
+
+    public static async Task<StaticAlphaScanSummary> ScanStaticAlphasAsync(
+        PLAConnection conn,
+        HisuiArea area,
+        int maxAdvances,
+        HuntFilter filter,
+        CancellationToken ct = default)
+    {
+        var alphas = PLAOffsets.GetStaticAlphas(area);
+        if (alphas.Length == 0)
+            return new StaticAlphaScanSummary(0, 0, 0, []);
+
+        var (_, raw) = await conn.ReadSpawnerTableRawAsync(alphas.Length).ConfigureAwait(false);
+        return await Task.Run(() => ParseStaticAlphas(raw, area, maxAdvances, filter, ct), ct).ConfigureAwait(false);
+    }
+
+    public static StaticAlphaScanSummary ParseStaticAlphas(
+        byte[] raw,
+        HisuiArea area,
+        int maxAdvances,
+        HuntFilter filter,
+        CancellationToken ct = default)
+    {
+        var alphas = PLAOffsets.GetStaticAlphas(area);
+        int groupCount = Math.Min(alphas.Length, raw.Length / Spawner8a.SIZE);
+        int checkedAlphas = 0;
+        int activeSeeds = 0;
+        var matches = new List<StaticAlphaMatch>();
+
+        for (int g = 0; g < groupCount; g++)
+        {
+            ct.ThrowIfCancellationRequested();
+            ushort species = ResolveSpeciesByName(alphas[g]);
+            if (filter.SpeciesFilter.Count > 0 && !filter.SpeciesFilter.Contains(species))
+                continue;
+
+            checkedAlphas++;
+            var spawner = new Spawner8a(raw.AsSpan(g * Spawner8a.SIZE, Spawner8a.SIZE));
+            var meta = spawner.Meta;
+            var slot0 = spawner[0];
+            bool slot0Active = slot0.IsEmpty == 0 && slot0.IsDead == 0 && slot0.GenerateSeed != 0;
+            if (!slot0Active && meta.GroupSeed == 0)
+                continue;
+
+            activeSeeds++;
+            int rolls = (slot0.IsSeen != 0 && slot0.FixedShinyRolls > 0)
+                ? slot0.FixedShinyRolls
+                : RngUtil.GetShinyRollsForSpecies(species, SpawnType.Regular);
+            int genderRatio = species != 0 ? PersonalTable.LA.GetFormEntry(species, 0).Gender : 127;
+            const int guaranteedIVs = 3;
+            Vector3 pos = IsValidCoord(slot0.Coordinate_00, slot0.Coordinate_04, slot0.Coordinate_08)
+                ? new Vector3(slot0.Coordinate_00, slot0.Coordinate_04, slot0.Coordinate_08)
+                : new Vector3(0, 0, 0);
+            ulong displayGroupSeed = slot0.GenerateSeed != 0 ? spawner.ComputeGroupSeed() : meta.GroupSeed;
+            string spName = species != 0 ? SpeciesName.GetSpeciesName(species, 2) : alphas[g];
+            string label = $"α-{alphas[g]}";
+
+            if (slot0Active)
+            {
+                var slotRng = new Xoroshiro128Plus(slot0.GenerateSeed);
+                _ = slotRng.Next();
+                ulong fixedSeed = slotRng.Next();
+                var roll0 = RngUtil.GenerateFixed(fixedSeed, rolls, guaranteedIVs, genderRatio);
+                if (RngUtil.MatchesRollFilter(roll0, filter))
+                {
+                    matches.Add(new StaticAlphaMatch
+                    {
+                        GroupId = g,
+                        Species = species,
+                        SpeciesName = spName,
+                        Label = label,
+                        Advance = 0,
+                        GroupSeed = displayGroupSeed,
+                        Position = pos,
+                        Roll = roll0,
+                    });
+                    continue;
+                }
+            }
+
+            ulong lookaheadSeed = 0;
+            int startAdv = slot0Active ? 1 : 0;
+            if (meta.GroupSeed != 0)
+            {
+                lookaheadSeed = meta.GroupSeed;
+            }
+            else if (slot0Active)
+            {
+                ulong orig = spawner.ComputeGroupSeed();
+                var r = new Xoroshiro128Plus(orig);
+                _ = r.Next();
+                _ = r.Next();
+                lookaheadSeed = r.Next();
+                startAdv = 1;
+            }
+
+            if (maxAdvances >= startAdv && lookaheadSeed != 0)
+            {
+                var hit = RngUtil.FindFirstMatchingAdvance(lookaheadSeed, startAdv, maxAdvances, rolls, guaranteedIVs, genderRatio, filter);
+                if (hit is { } h)
+                {
+                    matches.Add(new StaticAlphaMatch
+                    {
+                        GroupId = g,
+                        Species = species,
+                        SpeciesName = spName,
+                        Label = label,
+                        Advance = h.Advance,
+                        GroupSeed = displayGroupSeed,
+                        Position = pos,
+                        Roll = h.Roll,
+                    });
+                }
+            }
+        }
+
+        matches.Sort((a, b) =>
+        {
+            int c = a.Advance.CompareTo(b.Advance);
+            return c != 0 ? c : a.GroupId.CompareTo(b.GroupId);
+        });
+
+        return new StaticAlphaScanSummary(alphas.Length, checkedAlphas, activeSeeds, matches);
     }
 
     public static bool MatchesFilter(LiveSpawnEntry e, HuntFilter f)

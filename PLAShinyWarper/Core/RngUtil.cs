@@ -119,6 +119,45 @@ public static class RngUtil
         return GenerateFixed(genSeed, shinyRolls, guaranteedIVs, genderRatio);
     }
 
+    public static bool MatchesRollFilter(FixedRollResult roll, HuntFilter filter)
+    {
+        if (filter.RequireShiny && !roll.IsShiny)
+            return false;
+        if (filter.SquareShinyOnly && !roll.IsSquareShiny)
+            return false;
+        if (filter.MinPerfectIVs > 0 && roll.IVs.Count(v => v == 31) < filter.MinPerfectIVs)
+            return false;
+        return true;
+    }
+
+    public static (int Advance, FixedRollResult Roll)? FindFirstMatchingAdvance(
+        ulong nextGroupSeed,
+        int startAdvance,
+        int maxAdvance,
+        int shinyRolls,
+        int guaranteedIVs,
+        int genderRatio,
+        HuntFilter filter)
+    {
+        if (nextGroupSeed == 0 || startAdvance > maxAdvance)
+            return null;
+
+        var mainRng = new Xoroshiro128Plus(nextGroupSeed);
+        for (int adv = startAdvance; adv <= maxAdvance; adv++)
+        {
+            ulong subSeed = mainRng.Next();
+            _ = mainRng.Next(); // alpha seed
+            var slotRng = new Xoroshiro128Plus(subSeed);
+            _ = slotRng.Next(); // encounter slot
+            ulong fixedSeed = slotRng.Next();
+            var roll = GenerateFixed(fixedSeed, shinyRolls, guaranteedIVs, genderRatio);
+            if (MatchesRollFilter(roll, filter))
+                return (adv, roll);
+            mainRng = new Xoroshiro128Plus(mainRng.Next());
+        }
+        return null;
+    }
+
     public static int FindNextShinyAdvance(ulong groupSeed, int shinyRolls, int guaranteedIVs = 0, int maxAdvances = 250, int genderRatio = 127)
     {
         var mainRng = new Xoroshiro128Plus(groupSeed);

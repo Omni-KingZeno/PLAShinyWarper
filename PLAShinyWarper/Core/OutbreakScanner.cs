@@ -287,5 +287,10 @@ public static class OutbreakScanner
         entry.Summary = meta.HasResults
             ? $"{meta.Results.Count} path(s) found."
             : "No matching paths found.";
+        if (entry.SpawnedCount > 0)
+        {
+            entry.PermuteLines.Insert(0, $"⚠ WARNING: Outbreak already started (SpawnedCount={entry.SpawnedCount}). Reload a save from before approaching it for exact paths.");
+            entry.Summary += " (already started)";
+        }
     }
 }
