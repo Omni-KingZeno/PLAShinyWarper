@@ -18,7 +18,9 @@ public sealed class PLAConnection
     public bool HasShinyCharm { get; private set; }
     public int PerfectDexCount { get; private set; }
     public int CompleteDexCount { get; private set; }
-    public string ConnectionLabel => _usb.Connected ? "USB" : _wifi.Connected ? $"Wi-Fi ({_wifi.IP})" : "Disconnected";
+    public string ConnectionLabel => _usb.Connected
+        ? (_usb.Port is int p && p > 0 ? $"USB (Port {p})" : "USB")
+        : _wifi.Connected ? $"Wi-Fi ({_wifi.IP})" : "Disconnected";
 
     private IRAMReadWriter ActiveRW => _usb.Connected ? _usb : _wifi;
 
@@ -41,7 +43,7 @@ public sealed class PLAConnection
         }
     }
 
-    public async Task ConnectUsbAsync()
+    public async Task ConnectUsbAsync(int? port = null)
     {
         await _ioLock.WaitAsync().ConfigureAwait(false);
         try
@@ -50,7 +52,7 @@ public sealed class PLAConnection
             {
                 if (_wifi.Connected) _wifi.Disconnect();
                 if (_usb.Connected) _usb.Disconnect();
-                _usb.Connect();
+                _usb.Connect(port);
                 _cachedMainBase = 0;
             }).ConfigureAwait(false);
         }
@@ -414,7 +416,7 @@ public sealed class PLAConnection
         }
     }
 
-    public async Task<(ulong BaseAddr, byte[] Data)> ReadSpawnerTableRawAsync(int maxGroups = 480)
+    public async Task<(ulong BaseAddr, byte[] Data)> ReadSpawnerTableRawAsync(int maxGroups = AreaSpawnerSet8a.EntryCount)
     {
         await _ioLock.WaitAsync().ConfigureAwait(false);
         try
@@ -444,6 +446,65 @@ public sealed class PLAConnection
         {
             _ioLock.Release();
         }
+    }
+
+    public async Task<(ulong OrigGroupSeed, ulong MetaGroupSeed, ulong SpawnerHash, bool IsOriginal, int ActiveSlots)> ReadSpawnerInfoAsync(int groupId)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong baseAddr = ResolvePointerUnlocked(PLAOffsets.SpawnerTableJumps, PLAOffsets.SpawnerTableExpr);
+                if (baseAddr == 0)
+                    return (0UL, 0UL, 0UL, false, 0);
+
+                ulong addr = baseAddr + (ulong)(PLAOffsets.SpawnerHeaderOffset + groupId * PLAOffsets.SpawnerStride);
+                byte[] bytes = ActiveRW.ReadBytes(addr, PLAOffsets.SpawnerStride, RWMethod.Absolute);
+                if (bytes.Length < PLAOffsets.SpawnerStride)
+                    return (0UL, 0UL, 0UL, false, 0);
+
+                var sp = new Spawner8a(bytes);
+                ulong slot0GenSeed = sp[0].GenerateSeed;
+                ulong orig = slot0GenSeed != 0 ? sp.ComputeGroupSeed() : sp.Meta.GroupSeed;
+                bool isOrig = slot0GenSeed != 0 && sp.IsOriginalSeed(orig);
+                int active = 0;
+                for (int s = 0; s < Spawner8a.EntryCount; s++)
+                {
+                    var slot = sp[s];
+                    if (slot.IsEmpty == 0 && slot.IsDead == 0 && slot.GenerateSeed != 0)
+                        active++;
+                }
+                return (orig, sp.Meta.GroupSeed, sp.Meta.SpawnerHash, isOrig, active);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<(int GroupId, ulong OrigGroupSeed, ulong MetaGroupSeed, ulong SpawnerHash, bool IsOriginal)?> FindSpawnerByHashesAsync(ulong[] hashes)
+    {
+        if (hashes.Length == 0)
+            return null;
+        var hashSet = new HashSet<ulong>(hashes);
+        var (_, raw) = await ReadSpawnerTableRawAsync(AreaSpawnerSet8a.EntryCount).ConfigureAwait(false);
+        int groupCount = raw.Length / Spawner8a.SIZE;
+        for (int g = 0; g < groupCount; g++)
+        {
+            var sp = new Spawner8a(raw.AsSpan(g * Spawner8a.SIZE, Spawner8a.SIZE));
+            ulong h = sp.Meta.SpawnerHash;
+            if (!hashSet.Contains(h))
+                continue;
+
+            ulong slot0GenSeed = sp[0].GenerateSeed;
+            ulong orig = slot0GenSeed != 0 ? sp.ComputeGroupSeed() : sp.Meta.GroupSeed;
+            bool isOrig = slot0GenSeed != 0 && sp.IsOriginalSeed(orig);
+            return (g, orig, sp.Meta.GroupSeed, h, isOrig);
+        }
+        return null;
     }
 
     public async Task<ulong> ReadSpawnerGeneratorSeedAsync(int groupId)
@@ -730,9 +791,20 @@ public sealed class PLAConnection
     public async Task CloseAndRestartGameAsync(Action<string>? log, CancellationToken ct)
     {
         log?.Invoke("Closing game...");
-        await ClickAsync(SwitchButton.HOME, 1500, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.HOME, 2000, ct).ConfigureAwait(false);
         await ClickAsync(SwitchButton.X, 1000, ct).ConfigureAwait(false);
-        await ClickAsync(SwitchButton.A, 3500, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.A, 5000, ct).ConfigureAwait(false);
+
+        await _ioLock.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            _cachedMainBase = 0;
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
 
         log?.Invoke("Relaunching game...");
         await ClickAsync(SwitchButton.A, 1500, ct).ConfigureAwait(false);
@@ -741,13 +813,14 @@ public sealed class PLAConnection
         // Wait for title screen load then mash A until overworld
         await Task.Delay(12_000, ct).ConfigureAwait(false);
         int safety = 0;
-        while (!ct.IsCancellationRequested && safety < 60)
+        while (!ct.IsCancellationRequested && safety < 90)
         {
             if (await IsOnOverworldAsync().ConfigureAwait(false))
             {
                 await Task.Delay(1500, ct).ConfigureAwait(false);
                 if (await IsOnOverworldAsync().ConfigureAwait(false))
                 {
+                    await Task.Delay(2000, ct).ConfigureAwait(false);
                     log?.Invoke("Back on overworld.");
                     return;
                 }
@@ -755,6 +828,8 @@ public sealed class PLAConnection
             await ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
             safety++;
         }
+
+        log?.Invoke("Warning: timed out waiting for overworld after restarting game.");
     }
 }
 
