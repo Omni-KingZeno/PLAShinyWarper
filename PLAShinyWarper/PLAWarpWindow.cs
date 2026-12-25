@@ -28,10 +28,14 @@ namespace PLAShinyWarper
         private bool _pollBusy;
 
         // Top Bar
-        private TextBox _txtIp = null!;
-        private Button _btnWifi = null!;
-        private Button _btnUsb = null!;
+        private ComboBox _cmbProtocol = null!;
+        private Label _lblConnTarget = null!;
+        private TextBox _txtConnTarget = null!;
+        private Button _btnConnect = null!;
         private Button _btnDisconnect = null!;
+        private string _savedIp = "192.168.1.65";
+        private string _savedUsbPort = "";
+        private bool _updatingConnTarget;
         private Label _lblStatus = null!;
         private ComboBox _cmbArea = null!;
         private Button _btnSyncTrainer = null!;
@@ -84,6 +88,7 @@ namespace PLAShinyWarper
         private CheckBox _chkHuntAlpha = null!;
         private CheckBox _chkHuntSquare = null!;
         private NumericUpDown _numHuntMinIV = null!;
+        private NumericUpDown _numHuntMaxAdvances = null!;
         private TextBox _txtHuntSpecies = null!;
         private NumericUpDown _numHuntPollMs = null!;
         private TextBox _txtCampCoords = null!;
@@ -124,10 +129,13 @@ namespace PLAShinyWarper
         public PLAWarpWindow()
         {
             InitializeComponent();
+            Font = new Font("Segoe UI", 9f);
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
             _bot = new ShinyHuntBot(_conn);
             WireBotEvents();
+            SuspendLayout();
             BuildDashboard();
+            ResumeLayout(true);
 
             Load += OnFormLoaded;
             FormClosing += (_, _) =>
@@ -168,7 +176,15 @@ namespace PLAShinyWarper
         private void OnFormLoaded(object? sender, EventArgs e)
         {
             if (File.Exists(ConfigFile))
-                _txtIp.Text = File.ReadAllText(ConfigFile).Trim();
+            {
+                _savedIp = File.ReadAllText(ConfigFile).Trim();
+                if (_cmbProtocol.SelectedIndex == 0)
+                {
+                    _updatingConnTarget = true;
+                    try { _txtConnTarget.Text = _savedIp; }
+                    finally { _updatingConnTarget = false; }
+                }
+            }
 
             LoadPositions();
             _map.SetArea(CurrentArea);
@@ -181,21 +197,21 @@ namespace PLAShinyWarper
 
         private void BuildDashboard()
         {
-            var root = new TableLayoutPanel
-            {
-                Dock = DockStyle.Fill,
-                ColumnCount = 1,
-                RowCount = 3,
-                Padding = new Padding(6),
-            };
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
+            var root = MakeSingleColTable(3, new Padding(6));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             root.Controls.Add(BuildTopBar(), 0, 0);
             root.Controls.Add(BuildShinyBanner(), 0, 1);
 
-            _tabs = new TabControl { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9f) };
+            _tabs = new TabControl
+            {
+                Dock = DockStyle.Fill,
+                Padding = new Point(S(14), S(6)),
+                SizeMode = TabSizeMode.Normal,
+                Multiline = true,
+            };
             _tabs.TabPages.Add(BuildWarperTab());
             _tabs.TabPages.Add(BuildLiveMapTab());
             _tabs.TabPages.Add(BuildOutbreaksTab());
@@ -212,24 +228,44 @@ namespace PLAShinyWarper
             var panel = new FlowLayoutPanel
             {
                 Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
                 FlowDirection = FlowDirection.LeftToRight,
                 WrapContents = true,
                 Padding = new Padding(4),
+                Margin = new Padding(0, 0, 0, 4),
                 BackColor = Color.FromArgb(240, 244, 250),
                 BorderStyle = BorderStyle.FixedSingle,
             };
 
-            panel.Controls.Add(new Label { Text = "IP:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
-            _txtIp = new TextBox { Width = 120, Text = "192.168.1.65", Margin = new Padding(0, 4, 6, 0) };
-            _txtIp.TextChanged += (_, _) => { try { File.WriteAllText(ConfigFile, _txtIp.Text); } catch { } };
-            panel.Controls.Add(_txtIp);
+            _cmbProtocol = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(78), Margin = new Padding(2, 4, 6, 0) };
+            _cmbProtocol.Items.AddRange(["Wi-Fi", "USB"]);
+            _cmbProtocol.SelectedIndex = 0;
+            _cmbProtocol.SelectedIndexChanged += (_, _) => UpdateConnectionModeUI();
+            panel.Controls.Add(_cmbProtocol);
 
-            _btnWifi = MakeBtn("Connect Wi-Fi", 100, async (_, _) => await ConnectWifiAsync());
-            _btnUsb = MakeBtn("Connect USB", 96, async (_, _) => await ConnectUsbAsync());
+            _lblConnTarget = new Label { Text = "IP:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) };
+            panel.Controls.Add(_lblConnTarget);
+            _txtConnTarget = new TextBox { Width = S(130), Text = _savedIp, PlaceholderText = "192.168.1.65", Margin = new Padding(0, 4, 6, 0) };
+            _txtConnTarget.TextChanged += (_, _) =>
+            {
+                if (_updatingConnTarget) return;
+                if (_cmbProtocol.SelectedIndex == 0)
+                {
+                    _savedIp = _txtConnTarget.Text;
+                    try { File.WriteAllText(ConfigFile, _savedIp); } catch { }
+                }
+                else
+                {
+                    _savedUsbPort = _txtConnTarget.Text;
+                }
+            };
+            panel.Controls.Add(_txtConnTarget);
+
+            _btnConnect = MakeBtn("Connect", 86, async (_, _) => await ConnectAsync());
             _btnDisconnect = MakeBtn("Disconnect", 82, async (_, _) => await DisconnectAsync());
             _btnDisconnect.Enabled = false;
-            panel.Controls.Add(_btnWifi);
-            panel.Controls.Add(_btnUsb);
+            panel.Controls.Add(_btnConnect);
             panel.Controls.Add(_btnDisconnect);
 
             _lblStatus = new Label
@@ -239,13 +275,13 @@ namespace PLAShinyWarper
                 BackColor = Color.FromArgb(148, 163, 184),
                 ForeColor = Color.White,
                 Padding = new Padding(4, 3, 4, 3),
-                Margin = new Padding(6, 4, 10, 0),
+                Margin = new Padding(6, 5, 10, 0),
                 Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
             };
             panel.Controls.Add(_lblStatus);
 
             panel.Controls.Add(new Label { Text = "Area:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
-            _cmbArea = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 155, Margin = new Padding(0, 4, 6, 0) };
+            _cmbArea = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(180), Margin = new Padding(0, 4, 6, 0) };
             foreach (var a in PLAOffsets.AllAreas)
                 _cmbArea.Items.Add(PLAOffsets.GetAreaDisplayName(a));
             _cmbArea.SelectedIndex = 0;
@@ -267,7 +303,7 @@ namespace PLAShinyWarper
             panel.Controls.Add(_lblPlayerPos);
 
             panel.Controls.Add(new Label { Text = "TP Y+:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
-            _numTpYOffset = new NumericUpDown { DecimalPlaces = 1, Increment = 0.5M, Minimum = -10, Maximum = 50, Value = 2.0M, Width = 54, Margin = new Padding(0, 4, 8, 0) };
+            _numTpYOffset = new NumericUpDown { DecimalPlaces = 1, Increment = 0.5M, Minimum = -10, Maximum = 50, Value = 2.0M, Width = S(64), Margin = new Padding(0, 4, 8, 0) };
             panel.Controls.Add(_numTpYOffset);
 
             _chkInvincible = new CheckBox { Text = "Invincible", AutoSize = true, Margin = new Padding(4, 6, 4, 0) };
@@ -284,39 +320,54 @@ namespace PLAShinyWarper
 
         private Control BuildShinyBanner()
         {
-            _pnlShinyBanner = new Panel
+            var banner = new TableLayoutPanel
             {
                 Dock = DockStyle.Top,
-                Height = 34,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, S(36)),
                 Visible = false,
                 BackColor = Color.FromArgb(254, 240, 138),
                 BorderStyle = BorderStyle.FixedSingle,
                 Padding = new Padding(8, 4, 8, 4),
+                ColumnCount = 2,
+                RowCount = 1,
             };
+            banner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            banner.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            banner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _pnlShinyBanner = banner;
 
             _lblShinyBanner = new Label
             {
                 Dock = DockStyle.Fill,
+                AutoSize = true,
                 TextAlign = ContentAlignment.MiddleLeft,
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
                 ForeColor = Color.FromArgb(113, 63, 18),
             };
 
+            var bannerBtns = new FlowLayoutPanel
+            {
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FlowDirection = FlowDirection.LeftToRight,
+                WrapContents = false,
+                Margin = Padding.Empty,
+            };
             var btnJump = MakeBtn("Jump to Live Shinies", 145, (_, _) => { _tabs.SelectedIndex = 1; _chkShiniesOnly.Checked = true; });
-            btnJump.Dock = DockStyle.Right;
             var btnTp = MakeBtn("Teleport to Latest Shiny", 160, async (_, _) =>
             {
                 if (_latestShiny is not null)
                     await TeleportSafeAsync(_latestShiny.Position);
             });
-            btnTp.Dock = DockStyle.Right;
             var btnDismiss = MakeBtn("×", 28, (_, _) => _pnlShinyBanner.Visible = false);
-            btnDismiss.Dock = DockStyle.Right;
+            btnDismiss.MinimumSize = new Size(S(30), S(26));
+            btnDismiss.Padding = new Padding(S(4), S(2), S(4), S(2));
+            bannerBtns.Controls.AddRange([btnJump, btnTp, btnDismiss]);
 
-            _pnlShinyBanner.Controls.Add(_lblShinyBanner);
-            _pnlShinyBanner.Controls.Add(btnJump);
-            _pnlShinyBanner.Controls.Add(btnTp);
-            _pnlShinyBanner.Controls.Add(btnDismiss);
+            banner.Controls.Add(_lblShinyBanner, 0, 0);
+            banner.Controls.Add(bannerBtns, 1, 0);
             return _pnlShinyBanner;
         }
 
@@ -342,15 +393,15 @@ namespace PLAShinyWarper
 
             // Left: Saved Positions & Free Warp
             var grpWarp = new GroupBox { Text = "Saved Positions & Free Warp (positions.txt)", Dock = DockStyle.Fill, Padding = new Padding(10) };
-            var leftLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
+            var leftLayout = MakeSingleColTable(3);
             leftLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            leftLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-            leftLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 140));
+            leftLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            leftLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(136)));
 
             _lstPositions = new ListBox { Dock = DockStyle.Fill, Font = new Font("Consolas", 9.5f) };
             leftLayout.Controls.Add(_lstPositions, 0, 0);
 
-            var posBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var posBtns = MakeWrapFlow(new Padding(0, 4, 0, 4));
             posBtns.Controls.Add(MakeBtn("Save Current Pos", 130, async (_, _) => await SaveCurrentPosAsync()));
             posBtns.Controls.Add(MakeBtn("Load Selected", 110, async (_, _) => await LoadSelectedPosAsync()));
             posBtns.Controls.Add(MakeBtn("Delete Selected", 115, (_, _) => DeleteSelectedPos()));
@@ -358,9 +409,9 @@ namespace PLAShinyWarper
             leftLayout.Controls.Add(posBtns, 0, 1);
 
             var dpad = new GroupBox { Text = "Free Warp D-Pad", Dock = DockStyle.Fill, Padding = new Padding(8) };
-            var dpadFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var dpadFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true, Margin = Padding.Empty };
             dpadFlow.Controls.Add(new Label { Text = "Step:", AutoSize = true, Margin = new Padding(2, 8, 2, 0) });
-            _numStep = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 10, Width = 60, Margin = new Padding(0, 5, 12, 0) };
+            _numStep = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 10, Width = S(66), Margin = new Padding(0, 5, 12, 0) };
             dpadFlow.Controls.Add(_numStep);
             dpadFlow.Controls.Add(MakeBtn("▲ N (Z-)", 80, async (_, _) => await NudgeAsync(0, -(float)_numStep.Value)));
             dpadFlow.Controls.Add(MakeBtn("▼ S (Z+)", 80, async (_, _) => await NudgeAsync(0, (float)_numStep.Value)));
@@ -376,42 +427,47 @@ namespace PLAShinyWarper
             layout.Controls.Add(grpWarp, 0, 0);
 
             // Right: Time & Weather + Quick Actions
-            var rightStack = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            rightStack.RowStyles.Add(new RowStyle(SizeType.Absolute, 270));
+            var rightStack = MakeSingleColTable(2);
             rightStack.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+            rightStack.RowStyles.Add(new RowStyle(SizeType.Absolute, S(102)));
 
-            var grpEnv = new GroupBox { Text = "Time of Day & Weather (PLA 1.1.1)", Dock = DockStyle.Fill, Padding = new Padding(12) };
-            var envFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false };
+            var grpEnv = new GroupBox { Text = "Time of Day & Weather (PLA 1.1.1)", Dock = DockStyle.Fill, Padding = new Padding(8) };
+            var envLayout = MakeSingleColTable(4);
+            envLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            envLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            envLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            envLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var timeRow = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+            var timeRow = MakeWrapFlow();
             timeRow.Controls.Add(new Label { Text = "H:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
-            _numHour = new NumericUpDown { Minimum = 0, Maximum = 23, Value = 12, Width = 50 };
+            _numHour = new NumericUpDown { Minimum = 0, Maximum = 23, Value = 12, Width = S(58) };
             _numHour.ValueChanged += (_, _) => _lblTimePeriod.Text = GameTime.GetPeriodName((int)_numHour.Value);
             timeRow.Controls.Add(_numHour);
             timeRow.Controls.Add(new Label { Text = "M:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
-            _numMinute = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = 50 };
+            _numMinute = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = S(58) };
             timeRow.Controls.Add(_numMinute);
             timeRow.Controls.Add(new Label { Text = "S:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
-            _numSecond = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = 50 };
+            _numSecond = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = S(58) };
             timeRow.Controls.Add(_numSecond);
             _lblTimePeriod = new Label { Text = "Midday", AutoSize = true, Margin = new Padding(10, 7, 0, 0), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
             timeRow.Controls.Add(_lblTimePeriod);
-            envFlow.Controls.Add(timeRow);
+            envLayout.Controls.Add(timeRow, 0, 0);
 
-            var timeBtns = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 6, 0, 8) };
+            var timeBtns = MakeWrapFlow();
+            timeBtns.Margin = new Padding(0, 4, 0, 4);
             timeBtns.Controls.Add(MakeBtn("Read Time", 88, async (_, _) => await ReadTimeAsync()));
             timeBtns.Controls.Add(MakeBtn("Set Time", 82, async (_, _) => await SetTimeAsync((int)_numHour.Value, (int)_numMinute.Value, (int)_numSecond.Value)));
             timeBtns.Controls.Add(MakeBtn("Morning", 72, async (_, _) => await ApplyTimePresetAsync(6, 0, 0)));
             timeBtns.Controls.Add(MakeBtn("Midday", 68, async (_, _) => await ApplyTimePresetAsync(12, 0, 0)));
             timeBtns.Controls.Add(MakeBtn("Evening", 70, async (_, _) => await ApplyTimePresetAsync(19, 0, 0)));
             timeBtns.Controls.Add(MakeBtn("Night", 62, async (_, _) => await ApplyTimePresetAsync(22, 0, 0)));
-            envFlow.Controls.Add(timeBtns);
+            envLayout.Controls.Add(timeBtns, 0, 1);
 
-            _lblWeather = new Label { Text = "Weather:", AutoSize = true, Margin = new Padding(2, 10, 2, 2), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
-            envFlow.Controls.Add(_lblWeather);
+            _lblWeather = new Label { Text = "Weather:", AutoSize = true, Margin = new Padding(2, 4, 2, 2), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+            envLayout.Controls.Add(_lblWeather, 0, 2);
 
-            var weatherRow = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
-            _cmbWeather = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 };
+            var weatherRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true, Margin = Padding.Empty };
+            _cmbWeather = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(180), Margin = new Padding(0, 4, 6, 0) };
             _cmbWeather.Items.AddRange(new object[]
             {
                 new WeatherOption(WeatherType.Natural, "Natural (Clear Override)"),
@@ -428,13 +484,13 @@ namespace PLAShinyWarper
             weatherRow.Controls.Add(_cmbWeather);
             weatherRow.Controls.Add(MakeBtn("Read Weather", 102, async (_, _) => await ReadWeatherAsync()));
             weatherRow.Controls.Add(MakeBtn("Set Weather", 95, async (_, _) => await SetWeatherAsync()));
-            envFlow.Controls.Add(weatherRow);
+            envLayout.Controls.Add(weatherRow, 0, 3);
 
-            grpEnv.Controls.Add(envFlow);
+            grpEnv.Controls.Add(envLayout);
             rightStack.Controls.Add(grpEnv, 0, 0);
 
-            var grpQuick = new GroupBox { Text = "World Actions", Dock = DockStyle.Fill, Padding = new Padding(12) };
-            var quickFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var grpQuick = new GroupBox { Text = "World Actions", Dock = DockStyle.Fill, Padding = new Padding(8) };
+            var quickFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true, Margin = Padding.Empty };
             quickFlow.Controls.Add(MakeBtn("Trigger Space-Time Distortion", 210, async (_, _) => await TriggerDistortionSafeAsync()));
             quickFlow.Controls.Add(MakeBtn("Detach Virtual Controller", 180, async (_, _) => { await _conn.DetachControllerAsync(); }));
             grpQuick.Controls.Add(quickFlow);
@@ -451,14 +507,14 @@ namespace PLAShinyWarper
         private TabPage BuildLiveMapTab()
         {
             var page = new TabPage("Live Shinies & Map") { Padding = new Padding(6) };
-            var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterDistance = 540 };
+            var split = MakeSplit(0.45);
 
             // Left: Hisui Map
-            var mapPanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            mapPanel.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            var mapPanel = MakeSingleColTable(2);
+            mapPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             mapPanel.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var mapToolbar = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var mapToolbar = MakeWrapFlow(new Padding(0, 0, 0, 4));
             mapToolbar.Controls.Add(MakeBtn("Reset View", 86, (_, _) => _map.ResetView()));
             var chkReg = new CheckBox { Text = "Regular", Checked = true, AutoSize = true, Margin = new Padding(6, 6, 0, 0) };
             chkReg.CheckedChanged += (_, _) => { _map.ShowRegular = chkReg.Checked; _map.Invalidate(); };
@@ -487,12 +543,12 @@ namespace PLAShinyWarper
             split.Panel1.Controls.Add(mapPanel);
 
             // Right: Toolbar + Detail Card + Grid
-            var rightLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-            rightLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 62));
-            rightLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 96));
+            var rightLayout = MakeSingleColTable(3);
+            rightLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rightLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             rightLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var tool = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true };
+            var tool = MakeWrapFlow(new Padding(0, 0, 0, 4));
             tool.Controls.Add(MakeBtn("Scan Area Spawners", 140, async (_, _) => await ScanLiveSpawnersAsync()));
             _chkAutoPoll = new CheckBox { Text = "Auto-Poll (2s)", AutoSize = true, Margin = new Padding(6, 6, 0, 0) };
             _chkAutoPoll.CheckedChanged += (_, _) => _livePollTimer.Enabled = _chkAutoPoll.Checked;
@@ -512,15 +568,29 @@ namespace PLAShinyWarper
             }));
             tool.Controls.Add(MakeBtn("Send Seed -> Multi", 130, (_, _) =>
             {
-                if (SelectedLiveEntry() is { } e) { _txtMultiSeed.Text = $"{e.GroupSeed:X16}"; _numMultiGroupId.Value = Math.Clamp(e.GroupId, 0, 999); _tabs.SelectedIndex = 4; }
+                if (SelectedLiveEntry() is { } e) { _txtMultiSeed.Text = $"0x{e.GroupSeed:X16}"; _numMultiGroupId.Value = Math.Clamp(e.GroupId, 0, 999); _tabs.SelectedIndex = 4; }
             }));
             rightLayout.Controls.Add(tool, 0, 0);
 
-            var card = new Panel { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.FromArgb(245, 247, 250), Padding = new Padding(6) };
-            _picLiveSprite = new PictureBox { Dock = DockStyle.Left, Width = 80, SizeMode = PictureBoxSizeMode.CenterImage };
-            _lblLiveDetail = new Label { Dock = DockStyle.Fill, Font = new Font("Consolas", 8.5f), Text = "Select a spawner or click 'Scan Area Spawners' to inspect live RAM spawns." };
-            card.Controls.Add(_lblLiveDetail);
-            card.Controls.Add(_picLiveSprite);
+            var card = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, S(96)),
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(245, 247, 250),
+                Padding = new Padding(6),
+                ColumnCount = 2,
+                RowCount = 1,
+            };
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(84)));
+            card.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            card.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _picLiveSprite = new PictureBox { Dock = DockStyle.Fill, MinimumSize = new Size(S(76), S(76)), SizeMode = PictureBoxSizeMode.CenterImage };
+            _lblLiveDetail = new Label { Dock = DockStyle.Fill, AutoSize = true, Font = new Font("Consolas", 8.5f), Text = "Select a spawner or click 'Scan Area Spawners' to inspect live RAM spawns." };
+            card.Controls.Add(_picLiveSprite, 0, 0);
+            card.Controls.Add(_lblLiveDetail, 1, 0);
             rightLayout.Controls.Add(card, 0, 1);
 
             _dgvLive = MakeGrid();
@@ -580,12 +650,12 @@ namespace PLAShinyWarper
         private TabPage BuildOutbreaksTab()
         {
             var page = new TabPage("Outbreaks & MMO Permuter") { Padding = new Padding(8) };
-            var root = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-            root.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
+            var root = MakeSingleColTable(3);
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
 
-            var tool = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var tool = MakeWrapFlow(new Padding(0, 0, 0, 4));
             tool.Controls.Add(MakeBtn("Scan All Areas (MO + MMO)", 175, async (_, _) => await ScanOutbreaksAsync(_chkOutbreakPermuteOnScan.Checked)));
             tool.Controls.Add(MakeBtn("Permute Selected", 125, async (_, _) => await PermuteSelectedOutbreakAsync()));
             tool.Controls.Add(MakeBtn("Teleport Selected", 125, async (_, _) =>
@@ -595,12 +665,12 @@ namespace PLAShinyWarper
             _chkOutbreakPermuteOnScan = new CheckBox { Text = "Permute on Scan", AutoSize = true, Margin = new Padding(8, 6, 4, 0) };
             tool.Controls.Add(_chkOutbreakPermuteOnScan);
             tool.Controls.Add(new Label { Text = "Filter:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
-            _cmbOutbreakCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 110 };
+            _cmbOutbreakCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(130), Margin = new Padding(0, 4, 4, 0) };
             _cmbOutbreakCriteria.Items.AddRange(Enum.GetNames<PermuteCriteriaMode>());
             _cmbOutbreakCriteria.SelectedIndex = 0;
             tool.Controls.Add(_cmbOutbreakCriteria);
             tool.Controls.Add(new Label { Text = "Max Depth:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
-            _numOutbreakDepth = new NumericUpDown { Minimum = 4, Maximum = 22, Value = 15, Width = 50 };
+            _numOutbreakDepth = new NumericUpDown { Minimum = 4, Maximum = 22, Value = 15, Width = S(58), Margin = new Padding(0, 4, 4, 0) };
             tool.Controls.Add(_numOutbreakDepth);
             _lblOutbreakStatus = new Label { Text = "Ready", AutoSize = true, Margin = new Padding(10, 7, 0, 0) };
             tool.Controls.Add(_lblOutbreakStatus);
@@ -634,14 +704,26 @@ namespace PLAShinyWarper
             root.Controls.Add(_dgvOutbreaks, 0, 1);
 
             var detailPanel = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-            detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 330));
+            detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(350)));
             detailPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
-            var card = new Panel { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, Padding = new Padding(8), BackColor = Color.FromArgb(245, 247, 250) };
-            _picOutbreakSprite = new PictureBox { Dock = DockStyle.Top, Height = 96, SizeMode = PictureBoxSizeMode.CenterImage };
-            _lblOutbreakDetail = new Label { Dock = DockStyle.Fill, Font = new Font("Consolas", 8.5f), Text = "Scan outbreaks to view direct wave spawns and PermuteMMO paths." };
-            card.Controls.Add(_lblOutbreakDetail);
-            card.Controls.Add(_picOutbreakSprite);
+            var card = new Panel { Dock = DockStyle.Fill, AutoScroll = true, BorderStyle = BorderStyle.FixedSingle, Padding = new Padding(8), BackColor = Color.FromArgb(245, 247, 250) };
+            var cardInner = new TableLayoutPanel
+            {
+                Dock = DockStyle.Top,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                ColumnCount = 1,
+                RowCount = 2,
+            };
+            cardInner.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            cardInner.RowStyles.Add(new RowStyle(SizeType.Absolute, S(92)));
+            cardInner.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _picOutbreakSprite = new PictureBox { Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.CenterImage };
+            _lblOutbreakDetail = new Label { Dock = DockStyle.Fill, AutoSize = true, Font = new Font("Consolas", 8.5f), Text = "Scan outbreaks to view direct wave spawns and PermuteMMO paths." };
+            cardInner.Controls.Add(_picOutbreakSprite, 0, 0);
+            cardInner.Controls.Add(_lblOutbreakDetail, 0, 1);
+            card.Controls.Add(cardInner);
             detailPanel.Controls.Add(card, 0, 0);
 
             _rtbOutbreakPermute = new RichTextBox
@@ -676,6 +758,7 @@ namespace PLAShinyWarper
             _lblOutbreakDetail.Text =
                 $"{o.KindText} — {o.SpeciesName} ({o.AreaName})\n" +
                 $"Status: {o.StatusText}  |  Wave: {o.CountText}  |  Spawned: {o.SpawnedCount}\n" +
+                $"Rolls: {RngUtil.GetShinyRollsForSpecies(o.Species, o.IsMMO ? PermuteMMO.Lib.SpawnType.MMO : PermuteMMO.Lib.SpawnType.Outbreak)} ({(_conn.HasSyncedTrainer ? "Synced" : "Unsynced Default")})\n" +
                 $"Coords: {o.CoordsText}\n" +
                 $"Group Seed: {o.GroupSeed:X16}\n" +
                 $"Base Table: {o.BaseTable:X16}\n" +
@@ -714,38 +797,39 @@ namespace PLAShinyWarper
         {
             var page = new TabPage("Auto Shiny Hunter") { Padding = new Padding(10) };
             var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 1 };
-            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 420));
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(460)));
             layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
 
             var grpCfg = new GroupBox { Text = "Hunt Configuration", Dock = DockStyle.Fill, Padding = new Padding(10) };
             var flow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true };
 
-            flow.Controls.Add(MakeLabeledRow("Hunt Mode:", _cmbHuntMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 }));
+            flow.Controls.Add(MakeLabeledRow("Hunt Mode:", _cmbHuntMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(230) }));
             _cmbHuntMode.Items.AddRange(Enum.GetNames<HuntMode>());
             _cmbHuntMode.SelectedIndex = 0;
 
-            flow.Controls.Add(MakeLabeledRow("Outbreak Criteria:", _cmbHuntOutbreakCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 220 }));
+            flow.Controls.Add(MakeLabeledRow("Outbreak Criteria:", _cmbHuntOutbreakCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(230) }));
             _cmbHuntOutbreakCriteria.Items.AddRange(Enum.GetNames<PermuteCriteriaMode>());
             _cmbHuntOutbreakCriteria.SelectedIndex = 0;
 
             _chkHuntShiny = new CheckBox { Text = "Require Shiny", Checked = true, AutoSize = true };
             _chkHuntAlpha = new CheckBox { Text = "Require Alpha", AutoSize = true };
             _chkHuntSquare = new CheckBox { Text = "Square Shiny Only", AutoSize = true };
-            var flagsRow = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+            var flagsRow = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
             flagsRow.Controls.AddRange([_chkHuntShiny, _chkHuntAlpha, _chkHuntSquare]);
             flow.Controls.Add(flagsRow);
 
-            flow.Controls.Add(MakeLabeledRow("Min Perfect IVs:", _numHuntMinIV = new NumericUpDown { Minimum = 0, Maximum = 6, Value = 0, Width = 70 }));
-            flow.Controls.Add(MakeLabeledRow("Species (csv):", _txtHuntSpecies = new TextBox { Width = 220, PlaceholderText = "e.g. Eevee, Shinx (blank=any)" }));
-            flow.Controls.Add(MakeLabeledRow("Poll Delay (ms):", _numHuntPollMs = new NumericUpDown { Minimum = 500, Maximum = 30000, Increment = 250, Value = 2000, Width = 90 }));
+            flow.Controls.Add(MakeLabeledRow("Min Perfect IVs:", _numHuntMinIV = new NumericUpDown { Minimum = 0, Maximum = 6, Value = 0, Width = S(78) }));
+            flow.Controls.Add(MakeLabeledRow("Max Advances:", _numHuntMaxAdvances = new NumericUpDown { Minimum = 0, Maximum = 500, Increment = 5, Value = 50, Width = S(88) }));
+            flow.Controls.Add(MakeLabeledRow("Species (csv):", _txtHuntSpecies = new TextBox { Width = S(230), PlaceholderText = "e.g. Eevee, Shinx (blank=any)" }));
+            flow.Controls.Add(MakeLabeledRow("Poll Delay (ms):", _numHuntPollMs = new NumericUpDown { Minimum = 500, Maximum = 30000, Increment = 250, Value = 2000, Width = S(98) }));
 
-            flow.Controls.Add(MakeLabeledRow("Camp Coords:", _txtCampCoords = new TextBox { Width = 210 }));
-            var campBtns = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight };
+            flow.Controls.Add(MakeLabeledRow("Camp Coords:", _txtCampCoords = new TextBox { Width = S(230) }));
+            var campBtns = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
             campBtns.Controls.Add(MakeBtn("Capture Camp", 105, async (_, _) => { try { _txtCampCoords.Text = (await _conn.GetPlayerPosAsync()).ToString(); } catch (Exception ex) { ShowErr(ex); } }));
             campBtns.Controls.Add(MakeBtn("Area Laventon + Gate", 145, (_, _) => UpdateCampDefaultText()));
             flow.Controls.Add(campBtns);
 
-            flow.Controls.Add(MakeLabeledRow("Spawn Coords:", _txtSpawnCoords = new TextBox { Width = 210 }));
+            flow.Controls.Add(MakeLabeledRow("Spawn Coords:", _txtSpawnCoords = new TextBox { Width = S(230) }));
             flow.Controls.Add(MakeBtn("Capture Spawn", 110, async (_, _) => { try { _txtSpawnCoords.Text = (await _conn.GetPlayerPosAsync()).ToString(); } catch (Exception ex) { ShowErr(ex); } }));
 
             _chkHuntTpOnMatch = new CheckBox { Text = "Teleport to match automatically", Checked = true, AutoSize = true };
@@ -753,7 +837,7 @@ namespace PLAShinyWarper
             _chkHuntHomeOnMatch = new CheckBox { Text = "Press HOME on Switch when match found", AutoSize = true };
             flow.Controls.AddRange([_chkHuntTpOnMatch, _chkHuntInvincible, _chkHuntHomeOnMatch]);
 
-            var ctrlBtns = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 12, 0, 0) };
+            var ctrlBtns = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 12, 0, 0) };
             _btnHuntStart = MakeBtn("Start Bot", 100, (_, _) => StartBot());
             _btnHuntStart.BackColor = Color.FromArgb(22, 163, 74);
             _btnHuntStart.ForeColor = Color.White;
@@ -765,18 +849,20 @@ namespace PLAShinyWarper
             grpCfg.Controls.Add(flow);
             layout.Controls.Add(grpCfg, 0, 0);
 
-            var right = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            right.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            var right = MakeSingleColTable(2);
+            right.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             right.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             _lblHuntStats = new Label
             {
                 Dock = DockStyle.Fill,
+                AutoSize = true,
+                MinimumSize = new Size(0, S(34)),
                 Text = "State: Idle  |  Attempts: 0  |  Matches: 0  |  Elapsed: 00:00:00",
                 TextAlign = ContentAlignment.MiddleLeft,
                 BackColor = Color.FromArgb(240, 244, 250),
                 BorderStyle = BorderStyle.FixedSingle,
-                Padding = new Padding(8, 0, 0, 0),
+                Padding = new Padding(8, 6, 8, 6),
                 Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
             };
             right.Controls.Add(_lblHuntStats, 0, 0);
@@ -802,34 +888,34 @@ namespace PLAShinyWarper
         private TabPage BuildMultiDistortionTab()
         {
             var page = new TabPage("Multi-Spawners & Distortions") { Padding = new Padding(8) };
-            var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterDistance = 560 };
+            var split = MakeSplit(0.50);
 
             // Left: 25 Multi-Spawner Presets
             var grpMulti = new GroupBox { Text = "Multi-Spawner Permuter (25 Presets)", Dock = DockStyle.Fill, Padding = new Padding(8) };
-            var mLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 4 };
-            mLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
-            mLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 38));
-            mLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            var mLayout = MakeSingleColTable(4);
+            mLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            mLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            mLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             mLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            _cmbMultiPreset = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList };
+            _cmbMultiPreset = new ComboBox { Dock = DockStyle.Fill, DropDownStyle = ComboBoxStyle.DropDownList, Margin = new Padding(0, 0, 0, 4) };
             foreach (var p in MultiSpawnerPermuter.Presets)
                 _cmbMultiPreset.Items.Add(p);
             _cmbMultiPreset.SelectedIndex = 0;
             _cmbMultiPreset.SelectedIndexChanged += (_, _) => UpdateMultiInfo();
             mLayout.Controls.Add(_cmbMultiPreset, 0, 0);
 
-            _lblMultiInfo = new Label { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 8.5f), ForeColor = Color.FromArgb(51, 65, 85) };
+            _lblMultiInfo = new Label { Dock = DockStyle.Fill, AutoSize = true, Padding = new Padding(0, 2, 0, 4), Font = new Font("Segoe UI", 8.5f), ForeColor = Color.FromArgb(51, 65, 85) };
             mLayout.Controls.Add(_lblMultiInfo, 0, 1);
 
-            var seedRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var seedRow = MakeWrapFlow(new Padding(0, 0, 0, 4));
             seedRow.Controls.Add(new Label { Text = "Grp:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
-            _numMultiGroupId = new NumericUpDown { Minimum = 0, Maximum = 999, Value = 0, Width = 54 };
+            _numMultiGroupId = new NumericUpDown { Minimum = 0, Maximum = 999, Value = 0, Width = S(64), Margin = new Padding(0, 4, 4, 0) };
             seedRow.Controls.Add(_numMultiGroupId);
             seedRow.Controls.Add(MakeBtn("Read Seed", 78, async (_, _) => await ReadMultiSeedFromGameAsync()));
-            _txtMultiSeed = new TextBox { Width = 148, PlaceholderText = "Hex or decimal seed" };
+            _txtMultiSeed = new TextBox { Width = S(165), PlaceholderText = "Hex or decimal seed", Margin = new Padding(2, 4, 4, 0) };
             seedRow.Controls.Add(_txtMultiSeed);
-            _cmbMultiCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 92 };
+            _cmbMultiCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(125), Margin = new Padding(0, 4, 4, 0) };
             _cmbMultiCriteria.Items.AddRange(Enum.GetNames<PermuteCriteriaMode>());
             _cmbMultiCriteria.SelectedIndex = 0;
             seedRow.Controls.Add(_cmbMultiCriteria);
@@ -851,11 +937,11 @@ namespace PLAShinyWarper
 
             // Right: Space-Time Distortions
             var grpDist = new GroupBox { Text = "Space-Time Distortion Scanner & Trigger", Dock = DockStyle.Fill, Padding = new Padding(8) };
-            var dLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
-            dLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
+            var dLayout = MakeSingleColTable(2);
+            dLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             dLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var dBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var dBtns = MakeWrapFlow(new Padding(0, 0, 0, 4));
             dBtns.Controls.Add(MakeBtn("Scan Area Distortions", 150, async (_, _) => await ScanDistortionsAsync()));
             dBtns.Controls.Add(MakeBtn("Trigger Instant Distortion", 170, async (_, _) => await TriggerDistortionSafeAsync()));
             dBtns.Controls.Add(MakeBtn("Teleport Selected", 125, async (_, _) =>
@@ -899,33 +985,33 @@ namespace PLAShinyWarper
         private TabPage BuildReverserBattleTab()
         {
             var page = new TabPage("Seed Reverser & Battle") { Padding = new Padding(8) };
-            var split = new SplitContainer { Dock = DockStyle.Fill, Orientation = Orientation.Vertical, SplitterDistance = 560 };
+            var split = MakeSplit(0.50);
 
             // Left: EtumrepMMO Group Seed Reverser
             var grpRev = new GroupBox { Text = "EtumrepMMO Group Seed Reverser", Dock = DockStyle.Fill, Padding = new Padding(8) };
-            var rLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 5 };
-            rLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 34));
-            rLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 36));
+            var rLayout = MakeSingleColTable(5);
+            rLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             rLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
-            rLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 42));
-            rLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 70));
+            rLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            rLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, S(70)));
 
-            var srcRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var srcRow = MakeWrapFlow(new Padding(0, 0, 0, 2));
             _rbRevFiles = new RadioButton { Text = ".pa8 Files", Checked = true, AutoSize = true };
             _rbRevBattle = new RadioButton { Text = "Live Battle Wilds", AutoSize = true };
             _rbRevBox = new RadioButton { Text = "Live Box:", AutoSize = true };
-            _numRevBox = new NumericUpDown { Minimum = 1, Maximum = 32, Value = 1, Width = 44 };
-            _numRevStart = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 1, Width = 44 };
-            _numRevCount = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 4, Width = 44 };
+            _numRevBox = new NumericUpDown { Minimum = 1, Maximum = 32, Value = 1, Width = S(56) };
+            _numRevStart = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 1, Width = S(56) };
+            _numRevCount = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 4, Width = S(56) };
             srcRow.Controls.AddRange([_rbRevFiles, _rbRevBattle, _rbRevBox, _numRevBox, new Label { Text = "Slot:", AutoSize = true, Margin = new Padding(4, 6, 0, 0) }, _numRevStart, new Label { Text = "Cnt:", AutoSize = true, Margin = new Padding(4, 6, 0, 0) }, _numRevCount]);
             rLayout.Controls.Add(srcRow, 0, 0);
 
-            var optRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var optRow = MakeWrapFlow(new Padding(0, 0, 0, 4));
             optRow.Controls.Add(new Label { Text = "Max Rolls:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
-            _numRevMaxRolls = new NumericUpDown { Minimum = 1, Maximum = 32, Value = 32, Width = 50 };
+            _numRevMaxRolls = new NumericUpDown { Minimum = 1, Maximum = 32, Value = 32, Width = S(58), Margin = new Padding(0, 4, 4, 0) };
             optRow.Controls.Add(_numRevMaxRolls);
             optRow.Controls.Add(new Label { Text = "Mode:", AutoSize = true, Margin = new Padding(8, 7, 2, 0) });
-            _cmbRevMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 120 };
+            _cmbRevMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(130), Margin = new Padding(0, 4, 4, 0) };
             _cmbRevMode.Items.AddRange(Enum.GetNames<SpawnerType>());
             _cmbRevMode.SelectedIndex = 0;
             optRow.Controls.Add(_cmbRevMode);
@@ -936,7 +1022,7 @@ namespace PLAShinyWarper
             _lstReverserFiles = new ListBox { Dock = DockStyle.Fill, Font = new Font("Consolas", 8.5f) };
             rLayout.Controls.Add(_lstReverserFiles, 0, 2);
 
-            var runRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var runRow = MakeWrapFlow(new Padding(0, 4, 0, 4));
             runRow.Controls.Add(MakeBtn("Find Group Seed (Z3)", 155, async (_, _) => await RunSeedReverserAsync()));
             runRow.Controls.Add(MakeBtn("Send Seed -> Multi-Permuter", 185, (_, _) =>
             {
@@ -956,21 +1042,35 @@ namespace PLAShinyWarper
 
             // Right: Live Battle Wild Viewer
             var grpBattle = new GroupBox { Text = "Live Battle Wild Pokémon Viewer", Dock = DockStyle.Fill, Padding = new Padding(8) };
-            var bLayout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 3 };
-            bLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 40));
-            bLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 92));
+            var bLayout = MakeSingleColTable(3);
+            bLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            bLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             bLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
-            var bBtns = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight };
+            var bBtns = MakeWrapFlow(new Padding(0, 0, 0, 4));
             bBtns.Controls.Add(MakeBtn("Read Battle Wilds", 130, async (_, _) => await ReadBattleWildsAsync()));
             bBtns.Controls.Add(MakeBtn("Dump Selected .pa8", 135, (_, _) => DumpSelectedBattleWild()));
             bLayout.Controls.Add(bBtns, 0, 0);
 
-            var bCard = new Panel { Dock = DockStyle.Fill, BorderStyle = BorderStyle.FixedSingle, BackColor = Color.FromArgb(245, 247, 250), Padding = new Padding(6) };
-            _picBattleSprite = new PictureBox { Dock = DockStyle.Left, Width = 78, SizeMode = PictureBoxSizeMode.CenterImage };
-            _lblBattleDetail = new Label { Dock = DockStyle.Fill, Font = new Font("Consolas", 8.5f), Text = "Click 'Read Battle Wilds' during an active wild battle." };
-            bCard.Controls.Add(_lblBattleDetail);
-            bCard.Controls.Add(_picBattleSprite);
+            var bCard = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(0, S(92)),
+                BorderStyle = BorderStyle.FixedSingle,
+                BackColor = Color.FromArgb(245, 247, 250),
+                Padding = new Padding(6),
+                ColumnCount = 2,
+                RowCount = 1,
+            };
+            bCard.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, S(82)));
+            bCard.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            bCard.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            _picBattleSprite = new PictureBox { Dock = DockStyle.Fill, MinimumSize = new Size(S(74), S(74)), SizeMode = PictureBoxSizeMode.CenterImage };
+            _lblBattleDetail = new Label { Dock = DockStyle.Fill, AutoSize = true, Font = new Font("Consolas", 8.5f), Text = "Click 'Read Battle Wilds' during an active wild battle." };
+            bCard.Controls.Add(_picBattleSprite, 0, 0);
+            bCard.Controls.Add(_lblBattleDetail, 1, 0);
             bLayout.Controls.Add(bCard, 0, 1);
 
             _dgvBattle = MakeGrid();
@@ -1000,24 +1100,68 @@ namespace PLAShinyWarper
         // ------------------------------------------------------------------
         // Actions & Async Handlers
         // ------------------------------------------------------------------
-        private async Task ConnectWifiAsync()
+        private void UpdateConnectionModeUI()
         {
+            _updatingConnTarget = true;
             try
             {
-                await _conn.ConnectWifiAsync(_txtIp.Text, 6000);
-                UpdateConnectionUI();
-                await RefreshPlayerPosAsync();
+                if (_cmbProtocol.SelectedIndex == 0)
+                {
+                    _lblConnTarget.Text = "IP:";
+                    _txtConnTarget.PlaceholderText = "192.168.1.65";
+                    _txtConnTarget.Text = _savedIp;
+                }
+                else
+                {
+                    _lblConnTarget.Text = "Port:";
+                    _txtConnTarget.PlaceholderText = "Auto (or port #)";
+                    _txtConnTarget.Text = _savedUsbPort;
+                }
             }
-            catch (Exception ex) { ShowErr(ex); }
+            finally
+            {
+                _updatingConnTarget = false;
+            }
         }
 
-        private async Task ConnectUsbAsync()
+        private async Task ConnectAsync()
         {
             try
             {
-                await _conn.ConnectUsbAsync();
+                if (_cmbProtocol.SelectedIndex == 0)
+                {
+                    string raw = _txtConnTarget.Text.Trim();
+                    string host = raw;
+                    int port = 6000;
+                    int colon = raw.LastIndexOf(':');
+                    if (colon > 0 && colon < raw.Length - 1 && int.TryParse(raw[(colon + 1)..], out int parsedPort) && parsedPort > 0 && parsedPort <= 65535)
+                    {
+                        host = raw[..colon].Trim();
+                        port = parsedPort;
+                    }
+                    await _conn.ConnectWifiAsync(host, port);
+                }
+                else
+                {
+                    string portText = _txtConnTarget.Text.Trim();
+                    if (string.IsNullOrEmpty(portText))
+                    {
+                        await _conn.ConnectUsbAsync(null);
+                    }
+                    else if (int.TryParse(portText, out int usbPort) && usbPort >= 0)
+                    {
+                        await _conn.ConnectUsbAsync(usbPort);
+                    }
+                    else
+                    {
+                        MessageBox.Show("Enter a valid numeric USB port number, or leave blank to auto-detect.", "Invalid USB Port", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                        return;
+                    }
+                }
+
                 UpdateConnectionUI();
                 await RefreshPlayerPosAsync();
+                await SyncTrainerAsync(silent: true);
             }
             catch (Exception ex) { ShowErr(ex); }
         }
@@ -1039,7 +1183,7 @@ namespace PLAShinyWarper
             _lblStatus.BackColor = connected ? Color.FromArgb(22, 163, 74) : Color.FromArgb(148, 163, 184);
         }
 
-        private async Task SyncTrainerAsync()
+        private async Task SyncTrainerAsync(bool silent = false)
         {
             try
             {
@@ -1049,8 +1193,9 @@ namespace PLAShinyWarper
             }
             catch (Exception ex)
             {
-                _lblTrainer.Text = "Sync failed";
-                ShowErr(ex);
+                _lblTrainer.Text = silent ? "Dex: Not synced (load into game)" : "Sync failed";
+                if (!silent)
+                    ShowErr(ex);
             }
         }
 
@@ -1248,6 +1393,8 @@ namespace PLAShinyWarper
         {
             try
             {
+                if (_conn.IsConnected && !_conn.HasSyncedTrainer)
+                    await SyncTrainerAsync(silent: true);
                 _liveSpawns = await LiveRadarScanner.ScanAreaSpawnersAsync(_conn, CurrentArea, _chkLookahead.Checked, 120);
                 RefreshLiveGrid();
                 RebuildMapMarkers();
@@ -1282,6 +1429,8 @@ namespace PLAShinyWarper
             var markers = new List<MapMarker>();
             foreach (var s in _liveSpawns)
             {
+                if (MathF.Abs(s.Position.x) < 0.01f && MathF.Abs(s.Position.z) < 0.01f)
+                    continue;
                 var kind = s.IsShiny
                     ? (s.IsAlpha ? MapMarkerKind.ShinyAlpha : MapMarkerKind.Shiny)
                     : s.Category switch
@@ -1338,6 +1487,8 @@ namespace PLAShinyWarper
         {
             try
             {
+                if (_conn.IsConnected && !_conn.HasSyncedTrainer)
+                    await SyncTrainerAsync(silent: true);
                 var mode = Enum.Parse<PermuteCriteriaMode>(_cmbOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
                 int depth = (int)_numOutbreakDepth.Value;
                 _lblOutbreakStatus.Text = "Scanning...";
@@ -1363,6 +1514,8 @@ namespace PLAShinyWarper
             if (o is null) return;
             try
             {
+                if (_conn.IsConnected && !_conn.HasSyncedTrainer)
+                    await SyncTrainerAsync(silent: true);
                 var mode = Enum.Parse<PermuteCriteriaMode>(_cmbOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
                 int depth = (int)_numOutbreakDepth.Value;
                 _lblOutbreakStatus.Text = $"Permuting {o.SpeciesName}...";
@@ -1382,8 +1535,7 @@ namespace PLAShinyWarper
         private void UpdateCampDefaultText()
         {
             _txtCampCoords.Text = PLAOffsets.GetProfessorCoords(CurrentArea).ToString();
-            if (string.IsNullOrWhiteSpace(_txtSpawnCoords.Text))
-                _txtSpawnCoords.Text = PLAOffsets.JubilifeGateGuardCoords.ToString();
+            _txtSpawnCoords.Text = PLAOffsets.JubilifeGateGuardCoords.ToString();
         }
 
         private void StartBot()
@@ -1394,8 +1546,13 @@ namespace PLAShinyWarper
                 return;
             }
 
-            Vector3 camp = PLAOffsets.GetDefaultCampCoords(CurrentArea);
-            Vector3 spawn = camp;
+            var mode = Enum.Parse<HuntMode>(_cmbHuntMode.SelectedItem?.ToString() ?? "LiveRadarMonitor");
+            Vector3 camp = mode == HuntMode.StaticAlphaReset
+                ? PLAOffsets.GetProfessorCoords(CurrentArea)
+                : PLAOffsets.GetDefaultCampCoords(CurrentArea);
+            Vector3 spawn = mode == HuntMode.StaticAlphaReset
+                ? PLAOffsets.JubilifeGateGuardCoords
+                : camp;
             try { if (!string.IsNullOrWhiteSpace(_txtCampCoords.Text)) camp = Vector3.FromString(_txtCampCoords.Text); } catch { }
             try { if (!string.IsNullOrWhiteSpace(_txtSpawnCoords.Text)) spawn = Vector3.FromString(_txtSpawnCoords.Text); } catch { }
 
@@ -1423,9 +1580,8 @@ namespace PLAShinyWarper
                 }
             }
 
-            var mode = Enum.Parse<HuntMode>(_cmbHuntMode.SelectedItem?.ToString() ?? "LiveRadarMonitor");
             var obCriteria = Enum.Parse<PermuteCriteriaMode>(_cmbHuntOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
-            _bot.Start(mode, CurrentArea, filter, camp, spawn, (int)_numHuntPollMs.Value, _chkHuntTpOnMatch.Checked, _chkHuntInvincible.Checked, _chkHuntHomeOnMatch.Checked, obCriteria, TeleportYOffset);
+            _bot.Start(mode, CurrentArea, filter, camp, spawn, (int)_numHuntPollMs.Value, _chkHuntTpOnMatch.Checked, _chkHuntInvincible.Checked, _chkHuntHomeOnMatch.Checked, obCriteria, TeleportYOffset, (int)_numHuntMaxAdvances.Value);
         }
 
         private void AppendHuntLog(string msg)
@@ -1450,14 +1606,46 @@ namespace PLAShinyWarper
         {
             try
             {
-                ulong genSeed = await _conn.ReadSpawnerGeneratorSeedAsync((int)_numMultiGroupId.Value);
-                if (genSeed == 0)
+                int groupId = (int)_numMultiGroupId.Value;
+                var preset = _cmbMultiPreset.SelectedItem as MultiSpawnerPreset;
+                var info = await _conn.ReadSpawnerInfoAsync(groupId);
+                bool autoMatched = false;
+
+                if (preset is not null && preset.KnownHashes.Length > 0 && !preset.KnownHashes.Contains(info.SpawnerHash))
                 {
-                    MessageBox.Show("Generator seed was 0 for that Group ID.", "Read Seed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    var found = await _conn.FindSpawnerByHashesAsync(preset.KnownHashes);
+                    if (found is { } f)
+                    {
+                        groupId = f.GroupId;
+                        _numMultiGroupId.Value = Math.Clamp(groupId, (int)_numMultiGroupId.Minimum, (int)_numMultiGroupId.Maximum);
+                        info = (f.OrigGroupSeed, f.MetaGroupSeed, f.SpawnerHash, f.IsOriginal, 0);
+                        autoMatched = true;
+                    }
+                }
+
+                ulong seed = info.IsOriginal
+                    ? info.OrigGroupSeed
+                    : (info.OrigGroupSeed != 0 ? info.OrigGroupSeed : info.MetaGroupSeed);
+
+                if (seed == 0)
+                {
+                    MessageBox.Show($"Group seed was 0 for Group ID {groupId}. Load into the matching area or use Tab 6 Seed Reverser.", "Read Seed", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                     return;
                 }
-                ulong groupSeed = unchecked(genSeed - PLAOffsets.GroupSeedSubConst);
-                _txtMultiSeed.Text = $"{groupSeed:X16}";
+
+                _txtMultiSeed.Text = $"0x{seed:X16}";
+
+                if (!info.IsOriginal)
+                {
+                    _rtbMultiOutput.Text =
+                        $"⚠ Spawner Group #{groupId} (Hash {info.SpawnerHash:X16}) appears partially cleared or already despawned (IsOriginalSeed = false).\r\n" +
+                        $"Loaded seed: 0x{seed:X16} (Meta GroupSeed: 0x{info.MetaGroupSeed:X16}).\r\n" +
+                        $"For accurate permutations, reload a save from before approaching the spawner, OR catch the 2 Pokémon and use Tab 6 Seed Reverser (MultiSpawn mode).";
+                }
+                else if (autoMatched && preset is not null)
+                {
+                    _rtbMultiOutput.Text = $"Auto-located '{preset.Name}' at Group #{groupId} (Hash {info.SpawnerHash:X16}). Seed: 0x{seed:X16} (original untouched state).";
+                }
             }
             catch (Exception ex) { ShowErr(ex); }
         }
@@ -1573,9 +1761,72 @@ namespace PLAShinyWarper
         // ------------------------------------------------------------------
         // Helpers
         // ------------------------------------------------------------------
-        private static Button MakeBtn(string text, int width, EventHandler onClick)
+        private int S(int px) => (int)Math.Round(px * (DeviceDpi / 96.0));
+
+        private static TableLayoutPanel MakeSingleColTable(int rowCount, Padding? padding = null)
         {
-            var b = new Button { Text = text, Width = width, Height = 27, Margin = new Padding(2, 3, 2, 2), UseVisualStyleBackColor = true };
+            var t = new TableLayoutPanel
+            {
+                Dock = DockStyle.Fill,
+                ColumnCount = 1,
+                RowCount = rowCount,
+                Margin = Padding.Empty,
+                Padding = padding ?? Padding.Empty,
+            };
+            t.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            return t;
+        }
+
+        private SplitContainer MakeSplit(double leftRatio)
+        {
+            var split = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Vertical,
+            };
+            bool initialized = false;
+            void ApplyRatio()
+            {
+                if (initialized) return;
+                int minPane = S(240);
+                int minNeeded = (minPane * 2) + split.SplitterWidth;
+                if (split.Width <= minNeeded) return;
+                int target = (int)Math.Round(split.Width * leftRatio);
+                int max = split.Width - minPane - split.SplitterWidth;
+                split.Panel1MinSize = minPane;
+                split.Panel2MinSize = minPane;
+                split.SplitterDistance = Math.Clamp(target, minPane, max);
+                initialized = true;
+            }
+            split.SizeChanged += (_, _) => ApplyRatio();
+            split.VisibleChanged += (_, _) => ApplyRatio();
+            return split;
+        }
+
+        private static FlowLayoutPanel MakeWrapFlow(Padding? padding = null) => new()
+        {
+            Dock = DockStyle.Fill,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = true,
+            Margin = Padding.Empty,
+            Padding = padding ?? Padding.Empty,
+        };
+
+        private Button MakeBtn(string text, int minWidth, EventHandler onClick)
+        {
+            var b = new Button
+            {
+                Text = text,
+                AutoSize = true,
+                AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                MinimumSize = new Size(S(minWidth), S(24)),
+                Padding = new Padding(S(6), S(1), S(6), S(1)),
+                Margin = new Padding(S(2)),
+                TextAlign = ContentAlignment.MiddleCenter,
+                UseVisualStyleBackColor = true,
+            };
             b.Click += onClick;
             return b;
         }
@@ -1591,13 +1842,14 @@ namespace PLAShinyWarper
             MultiSelect = false,
             SelectionMode = DataGridViewSelectionMode.FullRowSelect,
             RowHeadersVisible = false,
+            ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize,
             BackgroundColor = Color.White,
         };
 
-        private static FlowLayoutPanel MakeLabeledRow(string label, Control ctrl)
+        private FlowLayoutPanel MakeLabeledRow(string label, Control ctrl)
         {
-            var row = new FlowLayoutPanel { AutoSize = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 2) };
-            row.Controls.Add(new Label { Text = label, Width = 115, AutoSize = false, Height = 22, TextAlign = ContentAlignment.MiddleLeft });
+            var row = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 2, 0, 2) };
+            row.Controls.Add(new Label { Text = label, AutoSize = true, MinimumSize = new Size(S(130), S(24)), TextAlign = ContentAlignment.MiddleLeft, Padding = new Padding(0, 3, 6, 0) });
             row.Controls.Add(ctrl);
             return row;
         }
