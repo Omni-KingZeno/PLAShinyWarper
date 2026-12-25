@@ -37,7 +37,8 @@ public sealed class ShinyHuntBot
         bool useInvincible,
         bool homeOnMatch,
         PermuteCriteriaMode outbreakCriteria = PermuteCriteriaMode.Shiny,
-        float teleportYOffset = 2.0f)
+        float teleportYOffset = 2.0f,
+        int maxAdvances = 50)
     {
         if (IsRunning)
             return;
@@ -48,14 +49,42 @@ public sealed class ShinyHuntBot
         MatchesFound = 0;
         StartedAt = DateTime.UtcNow;
 
-        OnStateChanged?.Invoke($"Running: {mode}");
-        OnLog?.Invoke($"Starting {mode} in {PLAOffsets.GetAreaDisplayName(area)}...");
+        string areaName = PLAOffsets.GetAreaDisplayName(area);
+        if (mode == HuntMode.StaticAlphaReset)
+        {
+            OnStateChanged?.Invoke($"Running: StaticAlphaReset (0..{maxAdvances} adv)");
+            OnLog?.Invoke($"Starting StaticAlphaReset in {areaName} (searching 0..{maxAdvances} advances)...");
+        }
+        else if (mode == HuntMode.DistortionReset)
+        {
+            int totalSlots = PLAOffsets.GetDistortionInfo(area).Count;
+            OnStateChanged?.Invoke($"Running: DistortionReset ({totalSlots} slots)");
+            OnLog?.Invoke($"Starting DistortionReset in {areaName} ({totalSlots} distortion slots)...");
+        }
+        else
+        {
+            OnStateChanged?.Invoke($"Running: {mode}");
+            OnLog?.Invoke($"Starting {mode} in {areaName}...");
+        }
 
         var ct = _cts.Token;
         _loopTask = Task.Run(async () =>
         {
             try
             {
+                if (!_conn.HasSyncedTrainer)
+                {
+                    try
+                    {
+                        var (hasCharm, complete, perfect) = await _conn.SyncTrainerSaveDataAsync().ConfigureAwait(false);
+                        OnLog?.Invoke($"Synced trainer data: Charm={(hasCharm ? "Yes" : "No")}, Dex Complete={complete}, Perfect={perfect}.");
+                    }
+                    catch (Exception ex)
+                    {
+                        OnLog?.Invoke($"Warning: could not auto-sync trainer data ({ExceptionUtil.FormatShort(ex)}).");
+                    }
+                }
+
                 if (useInvincible)
                 {
                     await _conn.SetInvincibleAsync(true).ConfigureAwait(false);
@@ -68,13 +97,13 @@ public sealed class ShinyHuntBot
                         await RunLiveRadarMonitorAsync(area, filter, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.OutbreakMmoReset:
-                        await RunOutbreakResetAsync(outbreakCriteria, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
+                        await RunOutbreakResetAsync(outbreakCriteria, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, useInvincible, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.StaticAlphaReset:
-                        await RunStaticAlphaResetAsync(area, filter, campPos, spawnPos, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
+                        await RunStaticAlphaResetAsync(area, filter, campPos, spawnPos, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, maxAdvances, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.DistortionReset:
-                        await RunDistortionResetAsync(area, filter, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
+                        await RunDistortionResetAsync(area, filter, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, useInvincible, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.WarpLoop:
                         await RunWarpLoopAsync(area, filter, campPos, spawnPos, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
@@ -151,7 +180,7 @@ public sealed class ShinyHuntBot
         while (!ct.IsCancellationRequested)
         {
             Attempts++;
-            var spawns = await LiveRadarScanner.ScanAreaSpawnersAsync(_conn, area, false, 0, 480, ct).ConfigureAwait(false);
+            var spawns = await LiveRadarScanner.ScanAreaSpawnersAsync(_conn, area, false, 0, 512, ct).ConfigureAwait(false);
             var hits = spawns.Where(s => LiveRadarScanner.MatchesFilter(s, filter) && !alertedSeeds.Contains(s.GroupSeed)).ToList();
             RaiseStats();
 
@@ -170,7 +199,41 @@ public sealed class ShinyHuntBot
         }
     }
 
-    private async Task RunOutbreakResetAsync(PermuteCriteriaMode criteria, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, CancellationToken ct)
+    private async Task<bool> TransitionMapWithAAsync(string label, CancellationToken ct)
+    {
+        bool leftOverworld = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+        for (int i = 0; i < 6 && !leftOverworld && !ct.IsCancellationRequested; i++)
+        {
+            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+            leftOverworld = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+        }
+
+        if (!leftOverworld)
+        {
+            OnLog?.Invoke($"Warning: {label} did not leave overworld (dialogue/map did not open).");
+            return false;
+        }
+
+        await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+        for (int i = 0; i < 45 && !ct.IsCancellationRequested; i++)
+        {
+            if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
+            {
+                await Task.Delay(1200, ct).ConfigureAwait(false);
+                if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
+                {
+                    OnLog?.Invoke($"{label}: arrived on overworld.");
+                    return true;
+                }
+            }
+            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+        }
+
+        OnLog?.Invoke($"Warning: {label} timed out waiting to return to overworld.");
+        return false;
+    }
+
+    private async Task RunOutbreakResetAsync(PermuteCriteriaMode criteria, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, bool useInvincible, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
@@ -190,6 +253,8 @@ public sealed class ShinyHuntBot
                 OnLog?.Invoke($"No matching outbreak paths across {outbreaks.Count} outbreaks. Restarting game...");
                 await _conn.ClickAsync(SwitchButton.B, 1000, ct).ConfigureAwait(false);
                 await _conn.CloseAndRestartGameAsync(OnLog, ct).ConfigureAwait(false);
+                if (useInvincible && !ct.IsCancellationRequested)
+                    await _conn.SetInvincibleAsync(true).ConfigureAwait(false);
 
                 OnLog?.Invoke("Departing Jubilife gate to roll fresh outbreaks...");
                 await _conn.ClickAsync(SwitchButton.Y, 1000, ct).ConfigureAwait(false);
@@ -206,7 +271,7 @@ public sealed class ShinyHuntBot
         }
     }
 
-    private async Task RunStaticAlphaResetAsync(HisuiArea area, HuntFilter filter, Vector3 campPos, Vector3 spawnPos, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, CancellationToken ct)
+    private async Task RunStaticAlphaResetAsync(HisuiArea area, HuntFilter filter, Vector3 campPos, Vector3 spawnPos, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, int maxAdvances, CancellationToken ct)
     {
         var alphaFilter = new HuntFilter
         {
@@ -218,71 +283,129 @@ public sealed class ShinyHuntBot
             SpeciesFilter = filter.SpeciesFilter,
         };
 
+        string areaName = PLAOffsets.GetAreaDisplayName(area);
+        OnLog?.Invoke($"Laventon coords: {campPos.ToDisplayString()}  |  Gate Guard coords: {spawnPos.ToDisplayString()}");
+        await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+        await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+
         while (!ct.IsCancellationRequested)
         {
             Attempts++;
-            OnLog?.Invoke($"Static Alpha Reset #{Attempts}...");
-            var spawns = await LiveRadarScanner.ScanAreaSpawnersAsync(_conn, area, false, 0, 480, ct).ConfigureAwait(false);
-            var hits = spawns.Where(s => LiveRadarScanner.MatchesFilter(s, alphaFilter)).ToList();
+            OnLog?.Invoke($"Static Alpha Reset #{Attempts} in {areaName} (searching advances 0..{maxAdvances})...");
+            var scan = await LiveRadarScanner.ScanStaticAlphasAsync(_conn, area, maxAdvances, alphaFilter, ct).ConfigureAwait(false);
             RaiseStats();
+            OnLog?.Invoke($"Scanned {scan.ActiveSeeds}/{scan.CheckedAlphas} active static alphas (of {scan.TotalAlphas} in area) across 0..{maxAdvances} advances. Matches: {scan.Matches.Count}.");
 
-            if (hits.Count > 0)
+            if (scan.Matches.Count > 0)
             {
-                var hit = hits[0];
-                await PauseOnMatchAsync($"{hit.ShinyTag} {hit.Label} ({hit.IVString}, {hit.NatureName})", hit.Position, teleport, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
+                foreach (var m in scan.Matches)
+                    OnLog?.Invoke($"  -> {m.ShinyTag} {m.Label} @ Adv #{m.Advance} ({m.IVString}, {m.NatureName}) | Seed: {m.GroupSeed:X16}");
+
+                var best = scan.Matches[0];
+                string advNote = best.Advance == 0 ? "Adv #0 (CURRENT SPAWN)" : $"Adv #{best.Advance} (respawn {best.Advance}x)";
+                Vector3? targetPos = (best.Position.x != 0 || best.Position.z != 0) ? best.Position : null;
+                await PauseOnMatchAsync($"{best.ShinyTag} {best.Label} @ {advNote} ({best.IVString}, {best.NatureName})", targetPos, teleport, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
             }
-            else
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            OnLog?.Invoke("Leaving map: teleporting to Professor Laventon...");
+            await _conn.SetPlayerPosAsync(campPos, 0.0f).ConfigureAwait(false);
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+            await _conn.SetStickAsync(SwitchStick.LEFT, -30_000, 0, 1000, ct).ConfigureAwait(false);
+            await Task.Delay(500, ct).ConfigureAwait(false);
+            bool leftOk = await TransitionMapWithAAsync("Return to Jubilife", ct).ConfigureAwait(false);
+            if (!leftOk && !ct.IsCancellationRequested)
             {
-                OnLog?.Invoke("Returning to Jubilife via Professor Laventon...");
+                await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
                 await _conn.SetPlayerPosAsync(campPos, 0.0f).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
                 await _conn.SetStickAsync(SwitchStick.LEFT, -30_000, 0, 1000, ct).ConfigureAwait(false);
-                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-                for (int i = 0; i < 40 && !ct.IsCancellationRequested; i++)
-                {
-                    if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
-                        break;
-                    await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-                }
-
-                OnLog?.Invoke("Re-entering area via Jubilife Gate Guard...");
-                await _conn.SetPlayerPosAsync(spawnPos, 0.0f).ConfigureAwait(false);
-                await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
-                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-                for (int i = 0; i < 40 && !ct.IsCancellationRequested; i++)
-                {
-                    if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
-                        break;
-                    await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-                }
-
-                await Task.Delay(Math.Max(1500, pollDelayMs), ct).ConfigureAwait(false);
+                await Task.Delay(500, ct).ConfigureAwait(false);
+                await TransitionMapWithAAsync("Return to Jubilife (retry)", ct).ConfigureAwait(false);
             }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            OnLog?.Invoke($"Re-entering {areaName} via Jubilife Gate Guard...");
+            await _conn.SetPlayerPosAsync(spawnPos, 0.0f).ConfigureAwait(false);
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+            await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
+            await Task.Delay(500, ct).ConfigureAwait(false);
+            bool enterOk = await TransitionMapWithAAsync($"Re-enter {areaName}", ct).ConfigureAwait(false);
+            if (!enterOk && !ct.IsCancellationRequested)
+            {
+                await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+                await _conn.SetPlayerPosAsync(spawnPos, 0.0f).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
+                await Task.Delay(500, ct).ConfigureAwait(false);
+                await TransitionMapWithAAsync($"Re-enter {areaName} (retry)", ct).ConfigureAwait(false);
+            }
+
+            await Task.Delay(Math.Max(1500, pollDelayMs), ct).ConfigureAwait(false);
         }
     }
 
-    private async Task RunDistortionResetAsync(HisuiArea area, HuntFilter filter, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, CancellationToken ct)
+    private async Task RunDistortionResetAsync(HisuiArea area, HuntFilter filter, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, bool useInvincible, CancellationToken ct)
     {
+        int totalSlots = PLAOffsets.GetDistortionInfo(area).Count;
+        string areaName = PLAOffsets.GetAreaDisplayName(area);
+
         while (!ct.IsCancellationRequested)
         {
             Attempts++;
-            OnLog?.Invoke($"Distortion Reset #{Attempts} in {PLAOffsets.GetAreaDisplayName(area)}...");
+            OnLog?.Invoke($"Distortion Reset #{Attempts} in {areaName} (scanning {totalSlots} distortion slots)...");
             var spawns = await LiveRadarScanner.ScanDistortionsAsync(_conn, area, ct).ConfigureAwait(false);
-            var hits = spawns.Where(s => LiveRadarScanner.MatchesFilter(s, filter)).ToList();
+            if (spawns.Count == 0 && !ct.IsCancellationRequested)
+            {
+                await Task.Delay(2000, ct).ConfigureAwait(false);
+                spawns = await LiveRadarScanner.ScanDistortionsAsync(_conn, area, ct).ConfigureAwait(false);
+            }
+
+            var validSpawns = spawns.Where(s => !s.Extra.Contains("Location Unknown", StringComparison.OrdinalIgnoreCase)).ToList();
+            var hits = validSpawns.Where(s => LiveRadarScanner.MatchesFilter(s, filter)).ToList();
             RaiseStats();
 
-            if (hits.Count > 0)
+            int rareCount = validSpawns.Count(s => s.Extra.StartsWith("Rare", StringComparison.OrdinalIgnoreCase));
+            int commonCount = validSpawns.Count - rareCount;
+            int alphaCount = validSpawns.Count(s => s.IsAlpha);
+            int shinyCount = validSpawns.Count(s => s.IsShiny);
+            OnLog?.Invoke($"Scanned {spawns.Count}/{totalSlots} active distortion slots ({commonCount} common, {rareCount} rare | {alphaCount} alpha, {shinyCount} shiny).");
+
+            if (spawns.Count == 0)
             {
-                var hit = hits[0];
-                await PauseOnMatchAsync($"{hit.ShinyTag} {hit.Label} ({hit.IVString})", hit.Position, teleport, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
+                OnLog?.Invoke("Warning: 0 active distortion slots read — ensure your save is inside the selected hunting area (not Jubilife Village).");
             }
             else
             {
-                OnLog?.Invoke($"No match in {spawns.Count} distortion slots. Restarting game...");
-                await _conn.CloseAndRestartGameAsync(OnLog, ct).ConfigureAwait(false);
-                await Task.Delay(Math.Max(1000, pollDelayMs), ct).ConfigureAwait(false);
+                var notables = validSpawns.Where(s => s.IsShiny || s.IsAlpha).Take(8).ToList();
+                foreach (var n in notables)
+                    OnLog?.Invoke($"  • {(n.IsShiny ? n.ShinyTag + " " : "")}{n.Label} ({n.IVString}, {n.NatureName})");
             }
+
+            bool matched = hits.Count > 0;
+            if (matched)
+            {
+                foreach (var h in hits)
+                    OnLog?.Invoke($"  -> MATCH: {h.ShinyTag} {h.Label} ({h.IVString}, {h.NatureName})");
+
+                var hit = hits[0];
+                await PauseOnMatchAsync($"{hit.ShinyTag} {hit.Label} ({hit.IVString}, {hit.NatureName})", hit.Position, teleport, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
+            }
+
+            if (ct.IsCancellationRequested)
+                break;
+
+            OnLog?.Invoke(matched
+                ? "Resetting game for fresh distortions..."
+                : $"No target match across {spawns.Count}/{totalSlots} distortion slots. Closing & restarting game...");
+            await _conn.CloseAndRestartGameAsync(OnLog, ct).ConfigureAwait(false);
+            if (useInvincible && !ct.IsCancellationRequested)
+                await _conn.SetInvincibleAsync(true).ConfigureAwait(false);
+            await Task.Delay(Math.Max(1500, pollDelayMs), ct).ConfigureAwait(false);
         }
     }
 
@@ -295,7 +418,7 @@ public sealed class ShinyHuntBot
             await _conn.SetPlayerPosAsync(spawnPos, 1.5f).ConfigureAwait(false);
             await Task.Delay(Math.Max(1200, pollDelayMs), ct).ConfigureAwait(false);
 
-            var spawns = await LiveRadarScanner.ScanAreaSpawnersAsync(_conn, area, false, 0, 480, ct).ConfigureAwait(false);
+            var spawns = await LiveRadarScanner.ScanAreaSpawnersAsync(_conn, area, false, 0, 512, ct).ConfigureAwait(false);
             var hits = spawns.Where(s => LiveRadarScanner.MatchesFilter(s, filter)).ToList();
             RaiseStats();
 
