@@ -49,15 +49,16 @@ namespace NHSE.Injection
 
         private int ReadInternal(byte[] buffer)
         {
-            int br = Connection.Receive(buffer, 0, 1, SocketFlags.None);
-            if (br <= 0)
-                return 0;
-            while (br < buffer.Length && buffer[br - 1] != (byte)'\n')
+            int br = 0;
+            while (br < buffer.Length)
             {
-                int r = Connection.Receive(buffer, br, 1, SocketFlags.None);
+                int r = Connection.Receive(buffer, br, buffer.Length - br, SocketFlags.None);
                 if (r <= 0)
                     break;
+                int prev = br;
                 br += r;
+                if (Array.IndexOf(buffer, (byte)'\n', prev, r) >= 0)
+                    break;
             }
             return br;
         }

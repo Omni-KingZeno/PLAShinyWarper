@@ -13,26 +13,51 @@ namespace NHSE.Injection
         private UsbEndpointWriter? writer;
 
         public bool Connected { get; private set; }
+        public int? Port { get; private set; }
         public int MaximumTransferSize { get { return 468; } }
 
         private readonly object _sync = new object();
 
-        public bool Connect()
+        public bool Connect(int? port = null)
         {
             lock (_sync)
             {
-                // Find and open the usb device.
-                //SwDevice = UsbDevice.OpenUsbDevice(SwFinder);
+                SwDevice = null;
+                Port = null;
+                var detectedPorts = new List<string>();
+
                 foreach (UsbRegistry ur in UsbDevice.AllDevices)
                 {
-                    if (ur.Vid == 1406 && ur.Pid == 12288)
-                        SwDevice = ur.Device;
-                }
-                //SwDevice = UsbDevice.OpenUsbDevice(MyUsbFinder);
+                    if (ur.Vid != 1406 || ur.Pid != 12288)
+                        continue;
 
-                // If the device is open and ready
+                    ur.DeviceProperties.TryGetValue("Address", out var addr);
+                    string? addrStr = addr?.ToString();
+                    if (!string.IsNullOrWhiteSpace(addrStr))
+                        detectedPorts.Add(addrStr);
+
+                    if (port.HasValue && port.Value > 0)
+                    {
+                        if (addrStr == port.Value.ToString())
+                        {
+                            SwDevice = ur.Device;
+                            Port = port.Value;
+                            break;
+                        }
+                    }
+                    else
+                    {
+                        SwDevice = ur.Device;
+                        if (int.TryParse(addrStr, out int parsedPort))
+                            Port = parsedPort;
+                        break;
+                    }
+                }
+
                 if (SwDevice == null)
                 {
+                    if (port.HasValue && port.Value > 0 && detectedPorts.Count > 0)
+                        throw new Exception($"USB device on port {port.Value} not found. Detected port(s): {string.Join(", ", detectedPorts)}.");
                     throw new Exception("Device Not Found.");
                 }
 
@@ -87,6 +112,7 @@ namespace NHSE.Injection
 
                 reader?.Dispose();
                 writer?.Dispose();
+                Port = null;
                 Connected = false;
             }
         }
