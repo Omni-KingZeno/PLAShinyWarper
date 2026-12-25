@@ -6,6 +6,13 @@ Combines live warping, time & weather editing, overworld shiny radar, an interac
 
 ---
 
+## Support Server
+Please refer to the [Wiki](https://github.com/Omni-KingZeno/PLAShinyWarper/wiki) first for usage information and help first, since most questions are answered there. If you have looked and need additional help, you can join the dedicated Discord server below!
+
+[<img src="https://canary.discordapp.com/api/guilds/1581074858270523495/widget.png?style=banner2">](https://discord.gg/56cWRKEAX3)
+
+---
+
 ## Features
 
 - **Warper & Environment (Tab 1):** Saved positions (`positions.txt`), free warp D-pad, Time of Day read/write + period presets, Weather overrides, instant Space-Time Distortion trigger, and virtual controller detach.
