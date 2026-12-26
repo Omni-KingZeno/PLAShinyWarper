@@ -74,6 +74,7 @@ namespace PLAShinyWarper
         // Tab 3: Outbreaks & MMO Permuter
         private DataGridView _dgvOutbreaks = null!;
         private ComboBox _cmbOutbreakCriteria = null!;
+        private ComboBox _cmbOutbreakPathFilter = null!;
         private NumericUpDown _numOutbreakDepth = null!;
         private CheckBox _chkOutbreakPermuteOnScan = null!;
         private PictureBox _picOutbreakSprite = null!;
@@ -84,6 +85,7 @@ namespace PLAShinyWarper
         // Tab 4: Auto Shiny Hunter
         private ComboBox _cmbHuntMode = null!;
         private ComboBox _cmbHuntOutbreakCriteria = null!;
+        private ComboBox _cmbHuntOutbreakPathFilter = null!;
         private CheckBox _chkHuntShiny = null!;
         private CheckBox _chkHuntAlpha = null!;
         private CheckBox _chkHuntSquare = null!;
@@ -96,6 +98,7 @@ namespace PLAShinyWarper
         private CheckBox _chkHuntTpOnMatch = null!;
         private CheckBox _chkHuntInvincible = null!;
         private CheckBox _chkHuntHomeOnMatch = null!;
+        private CheckBox _chkHuntRunToProf = null!;
         private Button _btnHuntStart = null!;
         private Button _btnHuntStop = null!;
         private Button _btnHuntContinue = null!;
@@ -662,6 +665,7 @@ namespace PLAShinyWarper
             {
                 if (SelectedOutbreak() is { } o) await TeleportSafeAsync(o.Position);
             }));
+            tool.Controls.Add(MakeBtn("Copy spawner.json", 130, (_, _) => CopySelectedOutbreakSpawnerJson()));
             _chkOutbreakPermuteOnScan = new CheckBox { Text = "Permute on Scan", AutoSize = true, Margin = new Padding(8, 6, 4, 0) };
             tool.Controls.Add(_chkOutbreakPermuteOnScan);
             tool.Controls.Add(new Label { Text = "Filter:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
@@ -669,6 +673,11 @@ namespace PLAShinyWarper
             _cmbOutbreakCriteria.Items.AddRange(Enum.GetNames<PermuteCriteriaMode>());
             _cmbOutbreakCriteria.SelectedIndex = 0;
             tool.Controls.Add(_cmbOutbreakCriteria);
+            tool.Controls.Add(new Label { Text = "Paths:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
+            _cmbOutbreakPathFilter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(148), Margin = new Padding(0, 4, 4, 0) };
+            _cmbOutbreakPathFilter.Items.AddRange(Enum.GetNames<PermutePathFilter>());
+            _cmbOutbreakPathFilter.SelectedIndex = 0;
+            tool.Controls.Add(_cmbOutbreakPathFilter);
             tool.Controls.Add(new Label { Text = "Max Depth:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
             _numOutbreakDepth = new NumericUpDown { Minimum = 4, Maximum = 22, Value = 15, Width = S(58), Margin = new Padding(0, 4, 4, 0) };
             tool.Controls.Add(_numOutbreakDepth);
@@ -755,12 +764,17 @@ namespace PLAShinyWarper
             }
 
             _picOutbreakSprite.Image = SpriteHelper.GetSprite(o.Species, o.Form, o.DirectShinyCount > 0 || o.HasPermutedShiny, o.DirectShalphaCount > 0 || o.HasPermutedShalpha, 84);
+            string blockSeedLine = (o.RawBlockGroupSeed != 0 && o.RawBlockGroupSeed != o.GroupSeed)
+                ? $"Block Seed: {o.RawBlockGroupSeed:X16} (post-init)\n"
+                : "";
             _lblOutbreakDetail.Text =
                 $"{o.KindText} — {o.SpeciesName} ({o.AreaName})\n" +
                 $"Status: {o.StatusText}  |  Wave: {o.CountText}  |  Spawned: {o.SpawnedCount}\n" +
                 $"Rolls: {RngUtil.GetShinyRollsForSpecies(o.Species, o.IsMMO ? PermuteMMO.Lib.SpawnType.MMO : PermuteMMO.Lib.SpawnType.Outbreak)} ({(_conn.HasSyncedTrainer ? "Synced" : "Unsynced Default")})\n" +
                 $"Coords: {o.CoordsText}\n" +
                 $"Group Seed: {o.GroupSeed:X16}\n" +
+                $"Seed Source: {o.SeedSource}\n" +
+                blockSeedLine +
                 $"Base Table: {o.BaseTable:X16}\n" +
                 $"Bonus Table: {o.BonusTable:X16}\n" +
                 $"Direct Hits: {o.DirectHitsText}\n" +
@@ -811,6 +825,10 @@ namespace PLAShinyWarper
             _cmbHuntOutbreakCriteria.Items.AddRange(Enum.GetNames<PermuteCriteriaMode>());
             _cmbHuntOutbreakCriteria.SelectedIndex = 0;
 
+            flow.Controls.Add(MakeLabeledRow("Outbreak Paths:", _cmbHuntOutbreakPathFilter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(230) }));
+            _cmbHuntOutbreakPathFilter.Items.AddRange(Enum.GetNames<PermutePathFilter>());
+            _cmbHuntOutbreakPathFilter.SelectedIndex = 0;
+
             _chkHuntShiny = new CheckBox { Text = "Require Shiny", Checked = true, AutoSize = true };
             _chkHuntAlpha = new CheckBox { Text = "Require Alpha", AutoSize = true };
             _chkHuntSquare = new CheckBox { Text = "Square Shiny Only", AutoSize = true };
@@ -835,7 +853,8 @@ namespace PLAShinyWarper
             _chkHuntTpOnMatch = new CheckBox { Text = "Teleport to match automatically", Checked = true, AutoSize = true };
             _chkHuntInvincible = new CheckBox { Text = "Enable Invincible patch while hunting", AutoSize = true };
             _chkHuntHomeOnMatch = new CheckBox { Text = "Press HOME on Switch when match found", AutoSize = true };
-            flow.Controls.AddRange([_chkHuntTpOnMatch, _chkHuntInvincible, _chkHuntHomeOnMatch]);
+            _chkHuntRunToProf = new CheckBox { Text = "Run to Professor instead of teleport (StaticAlpha)", AutoSize = true };
+            flow.Controls.AddRange([_chkHuntTpOnMatch, _chkHuntInvincible, _chkHuntHomeOnMatch, _chkHuntRunToProf]);
 
             var ctrlBtns = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 12, 0, 0) };
             _btnHuntStart = MakeBtn("Start Bot", 100, (_, _) => StartBot());
@@ -1490,9 +1509,10 @@ namespace PLAShinyWarper
                 if (_conn.IsConnected && !_conn.HasSyncedTrainer)
                     await SyncTrainerAsync(silent: true);
                 var mode = Enum.Parse<PermuteCriteriaMode>(_cmbOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
+                var pathFilter = Enum.Parse<PermutePathFilter>(_cmbOutbreakPathFilter.SelectedItem?.ToString() ?? "FeasibleOnly");
                 int depth = (int)_numOutbreakDepth.Value;
                 _lblOutbreakStatus.Text = "Scanning...";
-                _outbreaks = await OutbreakScanner.ScanAllAsync(_conn, permute, mode, depth, msg => SafeInvoke(() => _lblOutbreakStatus.Text = msg));
+                _outbreaks = await OutbreakScanner.ScanAllAsync(_conn, permute, mode, pathFilter, depth, msg => SafeInvoke(() => _lblOutbreakStatus.Text = msg));
                 _dgvOutbreaks.DataSource = new BindingList<OutbreakEntry>(_outbreaks);
                 _lblOutbreakStatus.Text = $"Found {_outbreaks.Count} outbreaks.";
                 RebuildMapMarkers();
@@ -1508,6 +1528,16 @@ namespace PLAShinyWarper
             }
         }
 
+        private void CopySelectedOutbreakSpawnerJson()
+        {
+            var o = SelectedOutbreak();
+            if (o is null)
+                return;
+            string json = OutbreakScanner.BuildSpawnerJson(o);
+            Clipboard.SetText(json);
+            _lblOutbreakStatus.Text = $"Copied PermuteMMO spawner.json for {o.SpeciesName} ({o.GroupSeed:X16}).";
+        }
+
         private async Task PermuteSelectedOutbreakAsync()
         {
             var o = SelectedOutbreak();
@@ -1517,9 +1547,10 @@ namespace PLAShinyWarper
                 if (_conn.IsConnected && !_conn.HasSyncedTrainer)
                     await SyncTrainerAsync(silent: true);
                 var mode = Enum.Parse<PermuteCriteriaMode>(_cmbOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
+                var pathFilter = Enum.Parse<PermutePathFilter>(_cmbOutbreakPathFilter.SelectedItem?.ToString() ?? "FeasibleOnly");
                 int depth = (int)_numOutbreakDepth.Value;
                 _lblOutbreakStatus.Text = $"Permuting {o.SpeciesName}...";
-                await OutbreakScanner.PermuteSingleOutbreakAsync(o, mode, depth);
+                await OutbreakScanner.PermuteSingleOutbreakAsync(o, mode, pathFilter, depth);
                 _dgvOutbreaks.Refresh();
                 ShowOutbreakDetail(o);
                 RebuildMapMarkers();
@@ -1581,7 +1612,8 @@ namespace PLAShinyWarper
             }
 
             var obCriteria = Enum.Parse<PermuteCriteriaMode>(_cmbHuntOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
-            _bot.Start(mode, CurrentArea, filter, camp, spawn, (int)_numHuntPollMs.Value, _chkHuntTpOnMatch.Checked, _chkHuntInvincible.Checked, _chkHuntHomeOnMatch.Checked, obCriteria, TeleportYOffset, (int)_numHuntMaxAdvances.Value);
+            var obPathFilter = Enum.Parse<PermutePathFilter>(_cmbHuntOutbreakPathFilter.SelectedItem?.ToString() ?? "FeasibleOnly");
+            _bot.Start(mode, CurrentArea, filter, camp, spawn, (int)_numHuntPollMs.Value, _chkHuntTpOnMatch.Checked, _chkHuntInvincible.Checked, _chkHuntHomeOnMatch.Checked, obCriteria, TeleportYOffset, (int)_numHuntMaxAdvances.Value, _chkHuntRunToProf.Checked, obPathFilter);
         }
 
         private void AppendHuntLog(string msg)

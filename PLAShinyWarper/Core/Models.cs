@@ -94,6 +94,14 @@ public enum PermuteCriteriaMode
     ShinyOrAlpha,
 }
 
+public enum PermutePathFilter
+{
+    FeasibleOnly,
+    NoMultiBattles,
+    SingleAdvancesOnly,
+    AllPaths,
+}
+
 public sealed class HuntFilter
 {
     public bool RequireShiny { get; set; } = true;
@@ -151,7 +159,11 @@ public sealed class OutbreakEntry
     public string SpeciesName => PKHeX.Core.SpeciesName.GetSpeciesName(Species, 2);
     public PermuteMMO.Lib.MassiveOutbreakSpawnerStatus Status { get; init; }
     public Vector3 Position { get; init; }
-    public ulong GroupSeed { get; init; }
+    public ulong GroupSeed { get; set; }
+    public ulong RawBlockGroupSeed { get; init; }
+    public string SeedSource { get; set; } = "Outbreak Block";
+    public bool IsVerifiedWave1Seed { get; set; } = true;
+    public int? LiveSpawnerGroupId { get; set; }
     public ulong CountSeed { get; init; }
     public ulong BaseTable { get; init; }
     public ulong BonusTable { get; init; }

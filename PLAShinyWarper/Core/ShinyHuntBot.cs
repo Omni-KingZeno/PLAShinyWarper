@@ -38,7 +38,9 @@ public sealed class ShinyHuntBot
         bool homeOnMatch,
         PermuteCriteriaMode outbreakCriteria = PermuteCriteriaMode.Shiny,
         float teleportYOffset = 2.0f,
-        int maxAdvances = 50)
+        int maxAdvances = 50,
+        bool runToProfessor = false,
+        PermutePathFilter outbreakPathFilter = PermutePathFilter.FeasibleOnly)
     {
         if (IsRunning)
             return;
@@ -67,6 +69,8 @@ public sealed class ShinyHuntBot
             OnLog?.Invoke($"Starting {mode} in {areaName}...");
         }
 
+        bool usesController = mode is HuntMode.StaticAlphaReset or HuntMode.DistortionReset or HuntMode.OutbreakMmoReset;
+
         var ct = _cts.Token;
         _loopTask = Task.Run(async () =>
         {
@@ -91,16 +95,21 @@ public sealed class ShinyHuntBot
                     OnLog?.Invoke("Invincible trainer patch enabled.");
                 }
 
+                if (usesController)
+                {
+                    await _conn.InitializeControllerAsync(OnLog, ct).ConfigureAwait(false);
+                }
+
                 switch (mode)
                 {
                     case HuntMode.LiveRadarMonitor:
                         await RunLiveRadarMonitorAsync(area, filter, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.OutbreakMmoReset:
-                        await RunOutbreakResetAsync(outbreakCriteria, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, useInvincible, ct).ConfigureAwait(false);
+                        await RunOutbreakResetAsync(outbreakCriteria, outbreakPathFilter, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, useInvincible, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.StaticAlphaReset:
-                        await RunStaticAlphaResetAsync(area, filter, campPos, spawnPos, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, maxAdvances, ct).ConfigureAwait(false);
+                        await RunStaticAlphaResetAsync(area, filter, campPos, spawnPos, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, maxAdvances, runToProfessor, ct).ConfigureAwait(false);
                         break;
                     case HuntMode.DistortionReset:
                         await RunDistortionResetAsync(area, filter, pollDelayMs, teleportOnMatch, homeOnMatch, teleportYOffset, useInvincible, ct).ConfigureAwait(false);
@@ -120,6 +129,11 @@ public sealed class ShinyHuntBot
             }
             finally
             {
+                if (usesController)
+                {
+                    try { await _conn.ResetStickAsync(CancellationToken.None).ConfigureAwait(false); } catch { }
+                    try { await _conn.DetachControllerAsync().ConfigureAwait(false); } catch { }
+                }
                 OnStateChanged?.Invoke("Idle");
                 RaiseStats();
             }
@@ -165,6 +179,7 @@ public sealed class ShinyHuntBot
         }
 
         _paused = true;
+        OnLog?.Invoke("PAUSED ON MATCH — click 'Continue' to resume (leave map / reset), or 'Stop'.");
         OnStateChanged?.Invoke("Paused (Match Found)");
         while (_paused && !ct.IsCancellationRequested)
             await Task.Delay(500, ct).ConfigureAwait(false);
@@ -199,47 +214,13 @@ public sealed class ShinyHuntBot
         }
     }
 
-    private async Task<bool> TransitionMapWithAAsync(string label, CancellationToken ct)
-    {
-        bool leftOverworld = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
-        for (int i = 0; i < 6 && !leftOverworld && !ct.IsCancellationRequested; i++)
-        {
-            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-            leftOverworld = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
-        }
-
-        if (!leftOverworld)
-        {
-            OnLog?.Invoke($"Warning: {label} did not leave overworld (dialogue/map did not open).");
-            return false;
-        }
-
-        await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-        for (int i = 0; i < 45 && !ct.IsCancellationRequested; i++)
-        {
-            if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
-            {
-                await Task.Delay(1200, ct).ConfigureAwait(false);
-                if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
-                {
-                    OnLog?.Invoke($"{label}: arrived on overworld.");
-                    return true;
-                }
-            }
-            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
-        }
-
-        OnLog?.Invoke($"Warning: {label} timed out waiting to return to overworld.");
-        return false;
-    }
-
-    private async Task RunOutbreakResetAsync(PermuteCriteriaMode criteria, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, bool useInvincible, CancellationToken ct)
+    private async Task RunOutbreakResetAsync(PermuteCriteriaMode criteria, PermutePathFilter pathFilter, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, bool useInvincible, CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             Attempts++;
             OnLog?.Invoke($"Outbreak Check #{Attempts}...");
-            var outbreaks = await OutbreakScanner.ScanAllAsync(_conn, runPermuter: true, criteriaMode: criteria, maxDepth: 15, progress: null, ct).ConfigureAwait(false);
+            var outbreaks = await OutbreakScanner.ScanAllAsync(_conn, runPermuter: true, criteriaMode: criteria, pathFilter: pathFilter, maxDepth: 15, progress: null, ct).ConfigureAwait(false);
             var hits = outbreaks.Where(o => o.PermuteResultCount > 0 || (criteria == PermuteCriteriaMode.ShinyAlpha ? o.DirectShalphaCount > 0 : o.DirectShinyCount > 0)).ToList();
             RaiseStats();
 
@@ -271,7 +252,196 @@ public sealed class ShinyHuntBot
         }
     }
 
-    private async Task RunStaticAlphaResetAsync(HisuiArea area, HuntFilter filter, Vector3 campPos, Vector3 spawnPos, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, int maxAdvances, CancellationToken ct)
+    private async Task<Vector3?> TryGetPlayerPosSafeAsync()
+    {
+        try
+        {
+            return await _conn.GetPlayerPosAsync().ConfigureAwait(false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task<bool> WaitForOverworldReturnAsync(string label, CancellationToken ct)
+    {
+        for (int i = 0; i < 45 && !ct.IsCancellationRequested; i++)
+        {
+            if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
+            {
+                await Task.Delay(1200, ct).ConfigureAwait(false);
+                if (await _conn.IsOnOverworldAsync().ConfigureAwait(false))
+                {
+                    OnLog?.Invoke($"{label}: arrived on overworld.");
+                    return true;
+                }
+            }
+            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+        }
+        OnLog?.Invoke($"Warning: {label} timed out waiting to return to overworld.");
+        return false;
+    }
+
+    private async Task<bool> LeaveToJubilifeViaTeleportAsync(Vector3 laventonPos, CancellationToken ct)
+    {
+        for (int attempt = 1; attempt <= 2 && !ct.IsCancellationRequested; attempt++)
+        {
+            OnLog?.Invoke($"Leaving map: teleporting to Professor Laventon (attempt {attempt}/2)...");
+            await _conn.SetPlayerPosAsync(laventonPos, 0.0f).ConfigureAwait(false);
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+
+            bool openedDialogue = false;
+            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+            openedDialogue = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+
+            if (!openedDialogue && !ct.IsCancellationRequested)
+            {
+                await _conn.SetStickAsync(SwitchStick.LEFT, -30_000, 0, 800, ct).ConfigureAwait(false);
+                await Task.Delay(400, ct).ConfigureAwait(false);
+                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+                openedDialogue = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+            }
+
+            if (!openedDialogue && !ct.IsCancellationRequested)
+            {
+                (int X, int Y)[] turns = [(0, 20_000), (30_000, 0), (0, -20_000)];
+                foreach (var (tx, ty) in turns)
+                {
+                    if (ct.IsCancellationRequested) break;
+                    await _conn.SetPlayerPosAsync(laventonPos, 0.0f).ConfigureAwait(false);
+                    await Task.Delay(600, ct).ConfigureAwait(false);
+                    await _conn.SetStickAsync(SwitchStick.LEFT, tx, ty, 400, ct).ConfigureAwait(false);
+                    await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+                    openedDialogue = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+                    if (openedDialogue) break;
+                }
+            }
+
+            if (!openedDialogue)
+            {
+                OnLog?.Invoke($"Warning: Laventon dialogue did not open (attempt {attempt}/2).");
+                await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            if (attempt == 2)
+            {
+                // In case player caught Pokémon and Laventon offers "Report Pokédex" before "Return to village"
+                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+                await _conn.ClickAsync(SwitchButton.DDOWN, 800, ct).ConfigureAwait(false);
+            }
+
+            await WaitForOverworldReturnAsync("Return to Jubilife", ct).ConfigureAwait(false);
+
+            var posAfter = await TryGetPlayerPosSafeAsync().ConfigureAwait(false);
+            if (posAfter is { } p && (p.DistanceTo(PLAOffsets.JubilifeGateGuardCoords) < 140f || p.DistanceTo(laventonPos) > 120f))
+            {
+                OnLog?.Invoke("Arrived in Jubilife Village.");
+                return true;
+            }
+
+            OnLog?.Invoke(posAfter is { } p2
+                ? $"Still near camp ({p2.ToDisplayString()}); retrying Laventon dialogue with DDOWN..."
+                : "Could not verify Jubilife coords; retrying...");
+        }
+
+        return false;
+    }
+
+    private async Task<bool> EnterAreaFromJubilifeViaTeleportAsync(Vector3 gatePos, string areaName, CancellationToken ct)
+    {
+        for (int attempt = 1; attempt <= 2 && !ct.IsCancellationRequested; attempt++)
+        {
+            OnLog?.Invoke($"Re-entering {areaName} via Jubilife Gate Guard (attempt {attempt}/2)...");
+            await _conn.SetPlayerPosAsync(gatePos, 0.0f).ConfigureAwait(false);
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+            await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
+            await Task.Delay(500, ct).ConfigureAwait(false);
+
+            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+            bool opened = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+            if (!opened && !ct.IsCancellationRequested)
+            {
+                await _conn.ClickAsync(SwitchButton.Y, 1500, ct).ConfigureAwait(false);
+                opened = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+            }
+            if (!opened && !ct.IsCancellationRequested)
+            {
+                await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+                opened = !await _conn.IsOnOverworldAsync().ConfigureAwait(false);
+            }
+
+            if (!opened)
+            {
+                OnLog?.Invoke($"Warning: Gate prompt did not open (attempt {attempt}/2).");
+                await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+                continue;
+            }
+
+            await WaitForOverworldReturnAsync($"Re-enter {areaName}", ct).ConfigureAwait(false);
+
+            var posAfter = await TryGetPlayerPosSafeAsync().ConfigureAwait(false);
+            if (posAfter is { } p && p.DistanceTo(PLAOffsets.JubilifeGateGuardCoords) > 60f)
+            {
+                OnLog?.Invoke($"Re-entered {areaName}.");
+                return true;
+            }
+
+            OnLog?.Invoke(posAfter is { } p2
+                ? $"Still near Jubilife gate ({p2.ToDisplayString()}); retrying re-entry..."
+                : "Could not verify hunting area coords; retrying...");
+        }
+
+        return false;
+    }
+
+    private async Task RoundTripViaRunToProfessorAsync(HisuiArea area, string areaName, CancellationToken ct)
+    {
+        OnLog?.Invoke("Running to Professor Laventon (no-teleport mode)...");
+        switch (area)
+        {
+            case HisuiArea.ObsidianFieldlands:
+                await _conn.SetStickAsync(SwitchStick.LEFT, 30_000, 32_767, 1000, ct).ConfigureAwait(false);
+                break;
+            case HisuiArea.CrimsonMirelands:
+                await _conn.SetStickAsync(SwitchStick.RIGHT, 19_500, 5000, 1000, ct).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                await _conn.SetStickAsync(SwitchStick.LEFT, 0, 4000, 200, ct).ConfigureAwait(false);
+                await _conn.ClickAsync(SwitchButton.Y, 1500, ct).ConfigureAwait(false);
+                break;
+            case HisuiArea.CobaltCoastlands:
+                await _conn.SetStickAsync(SwitchStick.RIGHT, 20_000, 5000, 1000, ct).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                await _conn.SetStickAsync(SwitchStick.LEFT, 0, 32_767, 1000, ct).ConfigureAwait(false);
+                break;
+            case HisuiArea.CoronetHighlands:
+                await _conn.SetStickAsync(SwitchStick.RIGHT, 19_000, 5000, 1000, ct).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                await _conn.SetStickAsync(SwitchStick.LEFT, 0, 32_767, 1200, ct).ConfigureAwait(false);
+                break;
+            case HisuiArea.AlabasterIcelands:
+                await _conn.SetStickAsync(SwitchStick.RIGHT, 19_000, 5000, 1000, ct).ConfigureAwait(false);
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                await _conn.SetStickAsync(SwitchStick.LEFT, 0, 32_767, 800, ct).ConfigureAwait(false);
+                break;
+        }
+
+        await _conn.ResetStickAsync(ct).ConfigureAwait(false);
+        for (int i = 0; i < 3; i++)
+            await _conn.ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+        await _conn.ClickAsync(SwitchButton.DDOWN, 1000, ct).ConfigureAwait(false);
+        await WaitForOverworldReturnAsync("Return to Jubilife", ct).ConfigureAwait(false);
+
+        OnLog?.Invoke($"Re-entering {areaName} from Jubilife gate...");
+        await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
+        await _conn.ResetStickAsync(ct).ConfigureAwait(false);
+        await _conn.ClickAsync(SwitchButton.Y, 1800, ct).ConfigureAwait(false);
+        await WaitForOverworldReturnAsync($"Re-enter {areaName}", ct).ConfigureAwait(false);
+    }
+
+    private async Task RunStaticAlphaResetAsync(HisuiArea area, HuntFilter filter, Vector3 campPos, Vector3 spawnPos, int pollDelayMs, bool teleport, bool homeOnMatch, float teleportYOffset, int maxAdvances, bool runToProfessor, CancellationToken ct)
     {
         var alphaFilter = new HuntFilter
         {
@@ -284,8 +454,9 @@ public sealed class ShinyHuntBot
         };
 
         string areaName = PLAOffsets.GetAreaDisplayName(area);
-        OnLog?.Invoke($"Laventon coords: {campPos.ToDisplayString()}  |  Gate Guard coords: {spawnPos.ToDisplayString()}");
-        await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+        OnLog?.Invoke(runToProfessor
+            ? "Mode: Run to Professor (no teleport)"
+            : $"Laventon coords: {campPos.ToDisplayString()}  |  Gate Guard coords: {spawnPos.ToDisplayString()}");
         await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
 
         while (!ct.IsCancellationRequested)
@@ -310,39 +481,16 @@ public sealed class ShinyHuntBot
             if (ct.IsCancellationRequested)
                 break;
 
-            OnLog?.Invoke("Leaving map: teleporting to Professor Laventon...");
-            await _conn.SetPlayerPosAsync(campPos, 0.0f).ConfigureAwait(false);
-            await Task.Delay(1000, ct).ConfigureAwait(false);
-            await _conn.SetStickAsync(SwitchStick.LEFT, -30_000, 0, 1000, ct).ConfigureAwait(false);
-            await Task.Delay(500, ct).ConfigureAwait(false);
-            bool leftOk = await TransitionMapWithAAsync("Return to Jubilife", ct).ConfigureAwait(false);
-            if (!leftOk && !ct.IsCancellationRequested)
+            if (runToProfessor)
             {
-                await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
-                await _conn.SetPlayerPosAsync(campPos, 0.0f).ConfigureAwait(false);
-                await Task.Delay(1000, ct).ConfigureAwait(false);
-                await _conn.SetStickAsync(SwitchStick.LEFT, -30_000, 0, 1000, ct).ConfigureAwait(false);
-                await Task.Delay(500, ct).ConfigureAwait(false);
-                await TransitionMapWithAAsync("Return to Jubilife (retry)", ct).ConfigureAwait(false);
+                await RoundTripViaRunToProfessorAsync(area, areaName, ct).ConfigureAwait(false);
             }
-
-            if (ct.IsCancellationRequested)
-                break;
-
-            OnLog?.Invoke($"Re-entering {areaName} via Jubilife Gate Guard...");
-            await _conn.SetPlayerPosAsync(spawnPos, 0.0f).ConfigureAwait(false);
-            await Task.Delay(1000, ct).ConfigureAwait(false);
-            await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
-            await Task.Delay(500, ct).ConfigureAwait(false);
-            bool enterOk = await TransitionMapWithAAsync($"Re-enter {areaName}", ct).ConfigureAwait(false);
-            if (!enterOk && !ct.IsCancellationRequested)
+            else
             {
-                await _conn.ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
-                await _conn.SetPlayerPosAsync(spawnPos, 0.0f).ConfigureAwait(false);
-                await Task.Delay(1000, ct).ConfigureAwait(false);
-                await _conn.SetStickAsync(SwitchStick.LEFT, 0, -30_000, 1000, ct).ConfigureAwait(false);
-                await Task.Delay(500, ct).ConfigureAwait(false);
-                await TransitionMapWithAAsync($"Re-enter {areaName} (retry)", ct).ConfigureAwait(false);
+                await LeaveToJubilifeViaTeleportAsync(campPos, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested)
+                    break;
+                await EnterAreaFromJubilifeViaTeleportAsync(spawnPos, areaName, ct).ConfigureAwait(false);
             }
 
             await Task.Delay(Math.Max(1500, pollDelayMs), ct).ConfigureAwait(false);
