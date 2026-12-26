@@ -122,6 +122,16 @@ public static class SpriteHelper
             yield return form == 1 ? "mr.-mime-galar.png" : "mr.-mime.png";
         if (species == (ushort)Species.PorygonZ)
             yield return "porygon-z.png";
+        if (species == (ushort)Species.Unown && form > 0)
+        {
+            yield return form switch
+            {
+                >= 1 and <= 25 => $"unown-{(char)('a' + form)}.png",
+                26 => "unown-!.png",
+                27 => "unown-_.png",
+                _ => "unown.png",
+            };
+        }
 
         string slugNoDot = slug.Replace(".", "");
 
