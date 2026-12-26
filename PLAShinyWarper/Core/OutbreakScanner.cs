@@ -26,6 +26,10 @@ public static class OutbreakScanner
                     if (a.IsMultiOblivious || a.IsMultiBeta || a.IsMultiScare)
                         return false;
                     break;
+                case PermutePathFilter.FeasibleNoGhosts:
+                    if (a.IsMultiOblivious || a.IsMultiBeta || a.IsMultiScare || a >= Advance.G1)
+                        return false;
+                    break;
                 case PermutePathFilter.NoMultiBattles:
                     if (a.IsMultiAny())
                         return false;
@@ -57,8 +61,20 @@ public static class OutbreakScanner
         PermutePathFilter pathFilter = PermutePathFilter.FeasibleOnly,
         int maxDepth = 15,
         Action<string>? progress = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default,
+        HisuiArea? currentArea = null)
     {
+        bool onOverworld = await conn.IsOnOverworldAsync().ConfigureAwait(false);
+        if (!onOverworld)
+        {
+            progress?.Invoke("Waiting for overworld load...");
+            for (int wait = 0; wait < 5 && !onOverworld; wait++)
+            {
+                await Task.Delay(1000, ct).ConfigureAwait(false);
+                onOverworld = await conn.IsOnOverworldAsync().ConfigureAwait(false);
+            }
+        }
+
         progress?.Invoke("Reading Mass Outbreak & MMO blocks...");
         byte[] moData = await conn.ReadMassOutbreakBlockAsync().ConfigureAwait(false);
         byte[] mmoData = await conn.ReadMassiveMassOutbreakBlockAsync().ConfigureAwait(false);
@@ -69,11 +85,51 @@ public static class OutbreakScanner
         }
         catch { }
 
+        var entries = ParseOutbreaks(moData, mmoData);
+        if (spawnerRaw.Length >= Spawner8a.SIZE)
+            ReconcileWithLiveSpawners(entries, spawnerRaw, currentArea);
+
+        if (onOverworld && entries.Any(e => (!currentArea.HasValue || e.Area == currentArea.Value) && e.LiveSpawnerGroupId == null))
+        {
+            int[] retryDelays = [1500, 1200];
+            for (int attempt = 0; attempt < retryDelays.Length; attempt++)
+            {
+                progress?.Invoke("Waiting for live outbreak spawners to initialize...");
+                await Task.Delay(retryDelays[attempt], ct).ConfigureAwait(false);
+
+                moData = await conn.ReadMassOutbreakBlockAsync().ConfigureAwait(false);
+                mmoData = await conn.ReadMassiveMassOutbreakBlockAsync().ConfigureAwait(false);
+                try
+                {
+                    (_, spawnerRaw) = await conn.ReadSpawnerTableRawAsync(AreaSpawnerSet8a.EntryCount).ConfigureAwait(false);
+                }
+                catch { }
+
+                entries = ParseOutbreaks(moData, mmoData);
+                if (spawnerRaw.Length >= Spawner8a.SIZE)
+                    ReconcileWithLiveSpawners(entries, spawnerRaw, currentArea);
+
+                bool allMatched = !entries.Any(e => (!currentArea.HasValue || e.Area == currentArea.Value) && e.LiveSpawnerGroupId == null);
+                int activeCount = spawnerRaw.Length >= Spawner8a.SIZE ? CountActiveSpawners(spawnerRaw) : 0;
+                if (allMatched || activeCount == 0)
+                    break;
+            }
+        }
+
+        if (!onOverworld)
+        {
+            foreach (var entry in entries)
+            {
+                if (entry.LiveSpawnerGroupId == null)
+                {
+                    entry.IsVerifiedWave1Seed = false;
+                    entry.SeedSource = "Outbreak Block (Scanned off-overworld — wait until loaded into camp or Jubilife & rescan!)";
+                }
+            }
+        }
+
         return await Task.Run(() =>
         {
-            var entries = ParseOutbreaks(moData, mmoData);
-            if (spawnerRaw.Length >= Spawner8a.SIZE)
-                ReconcileWithLiveSpawners(entries, spawnerRaw);
             progress?.Invoke($"Found {entries.Count} active outbreaks. Evaluating spawns...");
 
             for (int i = 0; i < entries.Count; i++)
@@ -93,6 +149,47 @@ public static class OutbreakScanner
         }, ct).ConfigureAwait(false);
     }
 
+    public static async Task<bool> ReconcileSingleEntryAsync(
+        PLAConnection conn,
+        OutbreakEntry entry,
+        HisuiArea? currentArea = null,
+        CancellationToken ct = default)
+    {
+        if (!conn.IsConnected)
+            return false;
+
+        if (!await conn.IsOnOverworldAsync().ConfigureAwait(false))
+            return false;
+
+        ct.ThrowIfCancellationRequested();
+
+        byte[] spawnerRaw = [];
+        try
+        {
+            (_, spawnerRaw) = await conn.ReadSpawnerTableRawAsync(AreaSpawnerSet8a.EntryCount).ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+
+        if (spawnerRaw.Length < Spawner8a.SIZE)
+            return false;
+
+        ulong oldSeed = entry.GroupSeed;
+        string oldSource = entry.SeedSource;
+        bool oldVerified = entry.IsVerifiedWave1Seed;
+
+        ReconcileWithLiveSpawners([entry], spawnerRaw, currentArea);
+
+        if (entry.GroupSeed != oldSeed)
+            EvaluateDirectSpawns(entry);
+
+        return entry.GroupSeed != oldSeed
+            || entry.SeedSource != oldSource
+            || entry.IsVerifiedWave1Seed != oldVerified;
+    }
+
     public static List<OutbreakEntry> ParseOutbreaks(byte[] moData, byte[] mmoData)
     {
         var results = new List<OutbreakEntry>();
@@ -110,6 +207,7 @@ public static class OutbreakScanner
                 {
                     IsMMO = false,
                     Area = area,
+                    BlockAreaIndex = i,
                     Index = i,
                     Species = sp.DisplaySpecies,
                     Form = sp.DisplayForm,
@@ -150,6 +248,7 @@ public static class OutbreakScanner
                     {
                         IsMMO = true,
                         Area = area,
+                        BlockAreaIndex = a,
                         Index = s,
                         Species = sp.DisplaySpecies,
                         Form = sp.DisplayForm,
@@ -199,11 +298,26 @@ public static class OutbreakScanner
         return rng.Next();
     }
 
-    public static void ReconcileWithLiveSpawners(List<OutbreakEntry> entries, byte[] spawnerRaw)
+    private static int CountActiveSpawners(byte[] spawnerRaw)
+    {
+        int groupCount = spawnerRaw.Length / Spawner8a.SIZE;
+        int active = 0;
+        for (int g = 0; g < groupCount; g++)
+        {
+            var sp = new Spawner8a(spawnerRaw.AsSpan(g * Spawner8a.SIZE, Spawner8a.SIZE));
+            if (sp[0].GenerateSeed != 0)
+                active++;
+        }
+        return active;
+    }
+
+    public static void ReconcileWithLiveSpawners(List<OutbreakEntry> entries, byte[] spawnerRaw, HisuiArea? currentArea = null)
     {
         int groupCount = spawnerRaw.Length / Spawner8a.SIZE;
         if (groupCount <= 0 || entries.Count == 0)
             return;
+
+        int activeSpawners = CountActiveSpawners(spawnerRaw);
 
         var candidates = new List<(int GroupId, ulong SpawnerHash, ulong OrigSeed, ulong MetaSeed, bool IsOriginal, bool IsOutbreak, Vector3 Pos)>();
         for (int g = 0; g < groupCount; g++)
@@ -213,7 +327,7 @@ public static class OutbreakScanner
             if (e0.GenerateSeed == 0)
                 continue;
             var meta = sp.Meta;
-            if (!meta.IsOutbreak && meta.SpawnerHash == 0)
+            if (!meta.IsOutbreak)
                 continue;
 
             ulong orig = sp.ComputeGroupSeed();
@@ -225,9 +339,6 @@ public static class OutbreakScanner
             candidates.Add((g, meta.SpawnerHash, orig, meta.GroupSeed, isOrig, meta.IsOutbreak, pos));
         }
 
-        if (candidates.Count == 0)
-            return;
-
         var usedGroups = new HashSet<int>();
 
         void ApplyMatch(OutbreakEntry entry, (int GroupId, ulong SpawnerHash, ulong OrigSeed, ulong MetaSeed, bool IsOriginal, bool IsOutbreak, Vector3 Pos) c)
@@ -237,14 +348,26 @@ public static class OutbreakScanner
             if (c.IsOriginal)
             {
                 ulong post4 = AdvanceAfterInitial4(c.OrigSeed);
-                entry.GroupSeed = c.OrigSeed;
-                entry.IsVerifiedWave1Seed = true;
-                if (entry.RawBlockGroupSeed == c.OrigSeed)
-                    entry.SeedSource = $"Live Spawner #{c.GroupId} (Verified Wave-1)";
-                else if (entry.RawBlockGroupSeed == post4 || entry.RawBlockGroupSeed == c.MetaSeed)
-                    entry.SeedSource = $"Live Spawner #{c.GroupId} (Recovered Wave-1; Block was post-init)";
+                bool matchesBlock = entry.RawBlockGroupSeed == 0
+                    || entry.RawBlockGroupSeed == c.OrigSeed
+                    || entry.RawBlockGroupSeed == post4
+                    || entry.RawBlockGroupSeed == c.MetaSeed;
+
+                if (matchesBlock)
+                {
+                    entry.GroupSeed = c.OrigSeed;
+                    entry.IsVerifiedWave1Seed = true;
+                    if (entry.RawBlockGroupSeed == c.OrigSeed)
+                        entry.SeedSource = $"Live Spawner #{c.GroupId} (Verified Wave-1)";
+                    else if (entry.RawBlockGroupSeed == post4 || entry.RawBlockGroupSeed == c.MetaSeed)
+                        entry.SeedSource = $"Live Spawner #{c.GroupId} (Recovered Wave-1; Block was post-init)";
+                    else
+                        entry.SeedSource = $"Live Spawner #{c.GroupId} (Recovered Wave-1)";
+                }
                 else
-                    entry.SeedSource = $"Live Spawner #{c.GroupId} (Recovered Wave-1)";
+                {
+                    entry.SeedSource = $"Outbreak Block (Live Spawner #{c.GroupId} seed differed: {c.OrigSeed:X16})";
+                }
             }
             else
             {
@@ -253,15 +376,14 @@ public static class OutbreakScanner
             }
         }
 
-        // Pass 1: MMOs (exact SpawnerNameHash match first, then proximity fallback)
-        foreach (var entry in entries)
+        if (candidates.Count > 0)
         {
-            if (!entry.IsMMO)
-                continue;
-
-            int matchIdx = -1;
-            if (entry.SpawnerNameHash != 0)
+            // Pass 1a: MMOs exact SpawnerNameHash match across all areas
+            foreach (var entry in entries)
             {
+                if (!entry.IsMMO || entry.SpawnerNameHash == 0)
+                    continue;
+
                 for (int i = 0; i < candidates.Count; i++)
                 {
                     var c = candidates[i];
@@ -269,88 +391,116 @@ public static class OutbreakScanner
                         continue;
                     if (c.SpawnerHash == entry.SpawnerNameHash)
                     {
-                        matchIdx = i;
+                        ApplyMatch(entry, c);
                         break;
                     }
                 }
             }
 
-            if (matchIdx < 0 && IsValidCoord(entry.Position.x, entry.Position.y, entry.Position.z))
+            // Pass 1b: MMOs coordinate proximity fallback (currentArea guarded)
+            foreach (var entry in entries)
             {
-                float bestDist = 40f;
-                for (int i = 0; i < candidates.Count; i++)
+                if (!entry.IsMMO || entry.LiveSpawnerGroupId.HasValue)
+                    continue;
+                if (currentArea.HasValue && entry.Area != currentArea.Value)
+                    continue;
+
+                int matchIdx = -1;
+                if (IsValidCoord(entry.Position.x, entry.Position.y, entry.Position.z))
                 {
-                    var c = candidates[i];
-                    if (usedGroups.Contains(c.GroupId) || !c.IsOutbreak)
-                        continue;
-                    if (!IsValidCoord(c.Pos.x, c.Pos.y, c.Pos.z))
-                        continue;
-                    float dist = HorizontalDistance(c.Pos, entry.Position);
-                    if (dist < bestDist)
+                    float bestDist = 40f;
+                    for (int i = 0; i < candidates.Count; i++)
                     {
-                        bestDist = dist;
-                        matchIdx = i;
+                        var c = candidates[i];
+                        if (usedGroups.Contains(c.GroupId) || !c.IsOutbreak)
+                            continue;
+                        if (!IsValidCoord(c.Pos.x, c.Pos.y, c.Pos.z))
+                            continue;
+                        float dist = HorizontalDistance(c.Pos, entry.Position);
+                        if (dist < bestDist)
+                        {
+                            bestDist = dist;
+                            matchIdx = i;
+                        }
                     }
                 }
+
+                if (matchIdx >= 0)
+                    ApplyMatch(entry, candidates[matchIdx]);
             }
 
-            if (matchIdx >= 0)
-                ApplyMatch(entry, candidates[matchIdx]);
+            // Pass 2: MOs (proximity match first, then single unmatched outbreak spawner fallback)
+            int moTotalCount = entries.Count(e => !e.IsMMO && (!currentArea.HasValue || e.Area == currentArea.Value));
+            foreach (var entry in entries)
+            {
+                if (entry.IsMMO)
+                    continue;
+                if (currentArea.HasValue && entry.Area != currentArea.Value)
+                    continue;
+
+                int matchIdx = -1;
+                if (IsValidCoord(entry.Position.x, entry.Position.y, entry.Position.z))
+                {
+                    float bestDist = 60f;
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        var c = candidates[i];
+                        if (usedGroups.Contains(c.GroupId) || !c.IsOutbreak)
+                            continue;
+                        if (!IsValidCoord(c.Pos.x, c.Pos.y, c.Pos.z))
+                            continue;
+                        float dist = HorizontalDistance(c.Pos, entry.Position);
+                        if (dist < bestDist)
+                        {
+                            bestDist = dist;
+                            matchIdx = i;
+                        }
+                    }
+                }
+
+                if (matchIdx < 0)
+                {
+                    var unmatchedOutbreaks = new List<int>();
+                    for (int i = 0; i < candidates.Count; i++)
+                    {
+                        var c = candidates[i];
+                        if (!usedGroups.Contains(c.GroupId) && c.IsOutbreak)
+                            unmatchedOutbreaks.Add(i);
+                    }
+
+                    if (unmatchedOutbreaks.Count == 1)
+                    {
+                        var c = candidates[unmatchedOutbreaks[0]];
+                        ulong post4 = AdvanceAfterInitial4(c.OrigSeed);
+                        if (entry.RawBlockGroupSeed == c.OrigSeed ||
+                            entry.RawBlockGroupSeed == post4 ||
+                            entry.RawBlockGroupSeed == c.MetaSeed ||
+                            moTotalCount == 1)
+                        {
+                            matchIdx = unmatchedOutbreaks[0];
+                        }
+                    }
+                }
+
+                if (matchIdx >= 0)
+                    ApplyMatch(entry, candidates[matchIdx]);
+            }
         }
 
-        // Pass 2: MOs (proximity match first, then single unmatched outbreak spawner fallback)
-        int moTotalCount = entries.Count(e => !e.IsMMO);
-        foreach (var entry in entries)
+        if (activeSpawners >= 10)
         {
-            if (entry.IsMMO)
-                continue;
-
-            int matchIdx = -1;
-            if (IsValidCoord(entry.Position.x, entry.Position.y, entry.Position.z))
+            HisuiArea? loadedFieldArea = entries.FirstOrDefault(e => e.LiveSpawnerGroupId.HasValue)?.Area ?? currentArea;
+            if (loadedFieldArea.HasValue)
             {
-                float bestDist = 60f;
-                for (int i = 0; i < candidates.Count; i++)
+                foreach (var entry in entries)
                 {
-                    var c = candidates[i];
-                    if (usedGroups.Contains(c.GroupId) || !c.IsOutbreak)
-                        continue;
-                    if (!IsValidCoord(c.Pos.x, c.Pos.y, c.Pos.z))
-                        continue;
-                    float dist = HorizontalDistance(c.Pos, entry.Position);
-                    if (dist < bestDist)
+                    if (entry.Area == loadedFieldArea.Value && entry.LiveSpawnerGroupId == null)
                     {
-                        bestDist = dist;
-                        matchIdx = i;
+                        entry.IsVerifiedWave1Seed = false;
+                        entry.SeedSource = $"Outbreak Block (Live spawner not loaded yet — wait 2s in overworld & rescan! Spawned={entry.SpawnedCount})";
                     }
                 }
             }
-
-            if (matchIdx < 0)
-            {
-                var unmatchedOutbreaks = new List<int>();
-                for (int i = 0; i < candidates.Count; i++)
-                {
-                    var c = candidates[i];
-                    if (!usedGroups.Contains(c.GroupId) && c.IsOutbreak)
-                        unmatchedOutbreaks.Add(i);
-                }
-
-                if (unmatchedOutbreaks.Count == 1)
-                {
-                    var c = candidates[unmatchedOutbreaks[0]];
-                    ulong post4 = AdvanceAfterInitial4(c.OrigSeed);
-                    if (entry.RawBlockGroupSeed == c.OrigSeed ||
-                        entry.RawBlockGroupSeed == post4 ||
-                        entry.RawBlockGroupSeed == c.MetaSeed ||
-                        moTotalCount == 1)
-                    {
-                        matchIdx = unmatchedOutbreaks[0];
-                    }
-                }
-            }
-
-            if (matchIdx >= 0)
-                ApplyMatch(entry, candidates[matchIdx]);
         }
     }
 
@@ -537,13 +687,16 @@ public static class OutbreakScanner
         entry.Summary = meta.HasResults
             ? $"{meta.Results.Count} path(s) found."
             : (pathFilter != PermutePathFilter.AllPaths ? $"No matching paths ({pathFilter})." : "No matching paths found.");
+        if (meta.Results.Any(r => r.Advances.Any(a => a >= Advance.G1)))
+            entry.PermuteLines.Insert(0, "ℹ Ghost step tip: G1/G2/G3 = clear 1–3 of the last 4 in Wave 1, move out of render distance & return, then CR.");
+
         if (!SaveFileParameter.UseSaveFileShinyRolls)
             entry.PermuteLines.Insert(0, "ℹ Note: Trainer Pokédex/Charm not synced — using max default shiny rolls. Click 'Sync Dex/Charm' for exact rolls.");
 
         if (!entry.IsVerifiedWave1Seed)
         {
-            entry.PermuteLines.Insert(0, $"⚠ WARNING: Outbreak already started (SpawnedCount={entry.SpawnedCount}). Reload a save from before approaching it for exact paths.");
-            entry.Summary += " (already started)";
+            entry.PermuteLines.Insert(0, $"⚠ WARNING: Unverified Wave-1 seed ({entry.SeedSource}). Wait until loaded in camp/Jubilife & rescan, or reload a pre-approach save.");
+            entry.Summary += " (unverified seed)";
         }
     }
 }

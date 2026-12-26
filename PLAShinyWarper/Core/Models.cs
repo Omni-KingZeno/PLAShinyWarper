@@ -97,6 +97,7 @@ public enum PermuteCriteriaMode
 public enum PermutePathFilter
 {
     FeasibleOnly,
+    FeasibleNoGhosts,
     NoMultiBattles,
     SingleAdvancesOnly,
     AllPaths,
@@ -153,6 +154,7 @@ public sealed class OutbreakEntry
     public bool IsMMO { get; init; }
     public HisuiArea Area { get; init; }
     public string AreaName => PLAOffsets.GetAreaDisplayName(Area);
+    public int BlockAreaIndex { get; init; }
     public int Index { get; init; }
     public ushort Species { get; init; }
     public ushort Form { get; init; }
