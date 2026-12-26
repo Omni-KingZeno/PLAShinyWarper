@@ -22,7 +22,12 @@ namespace NHSE.Injection
             Port = port;
             lock (_sync)
             {
-                Connection = new Socket(SocketType.Stream, ProtocolType.Tcp);
+                Connection = new Socket(SocketType.Stream, ProtocolType.Tcp)
+                {
+                    NoDelay = true,
+                    ReceiveTimeout = 10_000,
+                    SendTimeout = 5_000,
+                };
                 Connection.Connect(IP, Port);
                 Connected = true;
             }
@@ -83,7 +88,9 @@ namespace NHSE.Injection
                 // give it time to push data back
                 Thread.Sleep((length / 256));
                 var buffer = new byte[(length * 2) + 1];
-                var _ = ReadInternal(buffer);
+                int read = ReadInternal(buffer);
+                if (read < length * 2)
+                    return Array.Empty<byte>();
                 return Decoder.ConvertHexByteStringToBytes(buffer);
             }
         }
@@ -207,7 +214,9 @@ namespace NHSE.Injection
                 // give it time to push data back
                 Thread.Sleep((length / 256));
                 var buffer = new byte[(length * 2) + 1];
-                var _ = ReadInternal(buffer);
+                int read = ReadInternal(buffer);
+                if (read < length * 2)
+                    return Array.Empty<byte>();
                 return Decoder.ConvertHexByteStringToBytes(buffer);
             }
         }
@@ -308,7 +317,13 @@ namespace NHSE.Injection
         {
             List<byte> read = new List<byte>();
             for (int i = 0; i < length; i += MaximumTransferSize)
-                read.AddRange(ReadBytes(offset + (ulong)i, Math.Min(MaximumTransferSize, length - i), method));
+            {
+                int want = Math.Min(MaximumTransferSize, length - i);
+                byte[] chunk = ReadBytes(offset + (ulong)i, want, method);
+                if (chunk.Length < want)
+                    break;
+                read.AddRange(chunk);
+            }
             return read.ToArray();
         }
 

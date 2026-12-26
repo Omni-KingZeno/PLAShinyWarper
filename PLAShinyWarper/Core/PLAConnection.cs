@@ -291,11 +291,18 @@ public sealed class PLAConnection
             {
                 if (!IsConnected)
                     return false;
-                ulong addr = ResolvePointerUnlocked(PLAOffsets.OverworldJumps, PLAOffsets.OverworldExpr, PLAOffsets.OverworldFinal);
-                if (addr == 0)
+                try
+                {
+                    ulong addr = ResolvePointerUnlocked(PLAOffsets.OverworldJumps, PLAOffsets.OverworldExpr, PLAOffsets.OverworldFinal);
+                    if (addr == 0)
+                        return false;
+                    byte[] b = ActiveRW.ReadBytes(addr, 1, RWMethod.Absolute);
+                    return b.Length >= 1 && b[0] == 1;
+                }
+                catch
+                {
                     return false;
-                byte[] b = ActiveRW.ReadBytes(addr, 1, RWMethod.Absolute);
-                return b.Length >= 1 && b[0] == 1;
+                }
             }).ConfigureAwait(false);
         }
         finally
@@ -788,11 +795,43 @@ public sealed class PLAConnection
         }
     }
 
+    public async Task InitializeControllerAsync(Action<string>? log = null, CancellationToken ct = default)
+    {
+        log?.Invoke("Initializing virtual controller...");
+        await DetachControllerAsync().ConfigureAwait(false);
+        await Task.Delay(500, ct).ConfigureAwait(false);
+        await ResetStickAsync(ct).ConfigureAwait(false);
+        await Task.Delay(1000, ct).ConfigureAwait(false);
+        await ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
+        log?.Invoke("Virtual controller initialized.");
+    }
+
     public async Task CloseAndRestartGameAsync(Action<string>? log, CancellationToken ct)
     {
+        bool wasOnOverworld = await IsOnOverworldAsync().ConfigureAwait(false);
         log?.Invoke("Closing game...");
         await ClickAsync(SwitchButton.B, 500, ct).ConfigureAwait(false);
-        await ClickAsync(SwitchButton.HOME, 2000, ct).ConfigureAwait(false);
+
+        for (int attempt = 1; attempt <= 3; attempt++)
+        {
+            log?.Invoke(attempt == 1 ? "Sending HOME button..." : $"Sending HOME button (retry {attempt}/3)...");
+            await ClickAsync(SwitchButton.HOME, 2200, ct).ConfigureAwait(false);
+
+            if (!wasOnOverworld)
+                break;
+
+            bool stillOnOverworld = await IsOnOverworldAsync().ConfigureAwait(false);
+            if (!stillOnOverworld)
+                break;
+
+            log?.Invoke($"HOME did not leave overworld (attempt {attempt}/3); re-initializing virtual controller...");
+            await DetachControllerAsync().ConfigureAwait(false);
+            await Task.Delay(500, ct).ConfigureAwait(false);
+            await ResetStickAsync(ct).ConfigureAwait(false);
+            await Task.Delay(1000, ct).ConfigureAwait(false);
+        }
+
+        log?.Invoke("Closing game (X -> A)...");
         await ClickAsync(SwitchButton.X, 1000, ct).ConfigureAwait(false);
         await ClickAsync(SwitchButton.A, 5000, ct).ConfigureAwait(false);
 
@@ -806,13 +845,15 @@ public sealed class PLAConnection
             _ioLock.Release();
         }
 
-        log?.Invoke("Relaunching game...");
+        log?.Invoke("Relaunching game (A -> A)...");
         await ClickAsync(SwitchButton.A, 1500, ct).ConfigureAwait(false);
         await ClickAsync(SwitchButton.A, 1500, ct).ConfigureAwait(false);
 
         // Wait for title screen load then mash A until overworld
+        log?.Invoke("Waiting 12s for game boot...");
         await Task.Delay(12_000, ct).ConfigureAwait(false);
         int safety = 0;
+        bool rescueLogged = false;
         while (!ct.IsCancellationRequested && safety < 90)
         {
             if (await IsOnOverworldAsync().ConfigureAwait(false))
@@ -825,7 +866,14 @@ public sealed class PLAConnection
                     return;
                 }
             }
-            await ClickAsync(SwitchButton.A, 1000, ct).ConfigureAwait(false);
+
+            if (safety == 60 && !rescueLogged)
+            {
+                log?.Invoke("Still waiting for overworld after 60 checks; switching to slower A-press rescue interval (3s)...");
+                rescueLogged = true;
+            }
+
+            await ClickAsync(SwitchButton.A, safety >= 60 ? 3000 : 1000, ct).ConfigureAwait(false);
             safety++;
         }
 

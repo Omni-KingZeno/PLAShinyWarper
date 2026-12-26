@@ -119,17 +119,54 @@ namespace NHSE.Injection
 
         private int ReadInternal(byte[] buffer)
         {
-            byte[] sizeOfReturn = new byte[4];
-
-            //read size, no error checking as of yet, should be the required 368 bytes
             if (reader == null)
-                throw new Exception("USB writer is null, you may have disconnected the device during previous function");
+                throw new Exception("USB reader is null, you may have disconnected the device during previous function");
 
-            reader.Read(sizeOfReturn, 5000, out _);
+            byte[] sizeOfReturn = new byte[4];
+            int headerRead = 0;
+            while (headerRead < sizeOfReturn.Length)
+            {
+                var ecHeader = reader.Read(sizeOfReturn, headerRead, sizeOfReturn.Length - headerRead, 5000, out int hdrLen);
+                if (ecHeader != ErrorCode.None)
+                {
+                    Disconnect();
+                    throw new Exception(UsbDevice.LastErrorString);
+                }
+                if (hdrLen == 0)
+                {
+                    Disconnect();
+                    throw new Exception("USB read returned 0 bytes while reading response size header.");
+                }
+                headerRead += hdrLen;
+            }
 
-            //read stack
-            reader.Read(buffer, 5000, out var lenVal);
-            return lenVal;
+            int size = BitConverter.ToInt32(sizeOfReturn, 0);
+            if (size <= 0)
+                return 0;
+
+            byte[] recvBuf = size == buffer.Length ? buffer : new byte[size];
+            int transfSize = 0;
+            while (transfSize < size)
+            {
+                Thread.Sleep(1);
+                var ec = reader.Read(recvBuf, transfSize, Math.Min(reader.ReadBufferSize, size - transfSize), 5000, out int lenVal);
+                if (ec != ErrorCode.None)
+                {
+                    Disconnect();
+                    throw new Exception(UsbDevice.LastErrorString);
+                }
+                if (lenVal == 0)
+                {
+                    Disconnect();
+                    throw new Exception($"USB bulk read stalled at {transfSize}/{size} bytes.");
+                }
+                transfSize += lenVal;
+            }
+
+            if (!ReferenceEquals(recvBuf, buffer))
+                Buffer.BlockCopy(recvBuf, 0, buffer, 0, Math.Min(size, buffer.Length));
+
+            return Math.Min(size, buffer.Length);
         }
 
         private int SendInternal(byte[] buffer)
