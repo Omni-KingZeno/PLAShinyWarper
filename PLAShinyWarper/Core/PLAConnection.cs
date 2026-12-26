@@ -423,6 +423,60 @@ public sealed class PLAConnection
         }
     }
 
+    public async Task<byte[]> ReadSingleOutbreakRawAsync(bool isMmo, int blockAreaIndex, int spawnerIndex)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong blk = ResolvePointerUnlocked(PLAOffsets.OutbreakBlockJumps, PLAOffsets.OutbreakBlockExpr);
+                if (blk == 0)
+                    return [];
+                if (isMmo)
+                {
+                    ulong offset = (ulong)PLAOffsets.MassiveOutbreakOffset
+                        + (ulong)(blockAreaIndex * PermuteMMO.Lib.MassiveOutbreakArea8a.SIZE)
+                        + 0x10UL
+                        + (ulong)(spawnerIndex * PermuteMMO.Lib.MassiveOutbreakSpawner8a.SIZE);
+                    return ActiveRW.ReadBytes(blk + offset, PermuteMMO.Lib.MassiveOutbreakSpawner8a.SIZE, RWMethod.Absolute);
+                }
+                else
+                {
+                    ulong offset = (ulong)PLAOffsets.MassOutbreakOffset
+                        + (ulong)(blockAreaIndex * PermuteMMO.Lib.MassOutbreakSpawner8a.SIZE);
+                    return ActiveRW.ReadBytes(blk + offset, PermuteMMO.Lib.MassOutbreakSpawner8a.SIZE, RWMethod.Absolute);
+                }
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
+    public async Task<byte[]> ReadSingleSpawnerRawAsync(int groupId)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+                ulong baseAddr = ResolvePointerUnlocked(PLAOffsets.SpawnerTableJumps, PLAOffsets.SpawnerTableExpr);
+                if (baseAddr == 0)
+                    return [];
+                ulong addr = baseAddr + (ulong)(PLAOffsets.SpawnerHeaderOffset + groupId * PLAOffsets.SpawnerStride);
+                return ActiveRW.ReadBytes(addr, PLAOffsets.SpawnerStride, RWMethod.Absolute);
+            }).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
+    }
+
     public async Task<(ulong BaseAddr, byte[] Data)> ReadSpawnerTableRawAsync(int maxGroups = AreaSpawnerSet8a.EntryCount)
     {
         await _ioLock.WaitAsync().ConfigureAwait(false);

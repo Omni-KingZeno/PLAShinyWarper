@@ -17,6 +17,7 @@ namespace PLAShinyWarper
 
         private readonly PLAConnection _conn = new();
         private readonly ShinyHuntBot _bot;
+        private readonly MmoTraceRecorder _mmoTracer = new();
         private readonly List<Vector3> _positions = [];
         private List<LiveSpawnEntry> _liveSpawns = [];
         private List<OutbreakEntry> _outbreaks = [];
@@ -81,6 +82,7 @@ namespace PLAShinyWarper
         private Label _lblOutbreakDetail = null!;
         private RichTextBox _rtbOutbreakPermute = null!;
         private Label _lblOutbreakStatus = null!;
+        private Button _btnOutbreakTrace = null!;
 
         // Tab 4: Auto Shiny Hunter
         private ComboBox _cmbHuntMode = null!;
@@ -145,6 +147,10 @@ namespace PLAShinyWarper
             {
                 _livePollTimer.Stop();
                 _bot.Stop();
+                if (_mmoTracer.IsRecording)
+                {
+                    try { _mmoTracer.StopAndSaveAsync().GetAwaiter().GetResult(); } catch { }
+                }
             };
 
             _livePollTimer.Tick += async (_, _) => await AutoPollTickAsync();
@@ -152,6 +158,7 @@ namespace PLAShinyWarper
 
         private void WireBotEvents()
         {
+            _mmoTracer.OnStatus += msg => SafeInvoke(() => _lblOutbreakStatus.Text = msg);
             _bot.OnLog += msg => SafeInvoke(() => AppendHuntLog(msg));
             _bot.OnStateChanged += state => SafeInvoke(() => _lblHuntStats.Tag = state);
             _bot.OnStatsChanged += (attempts, matches, elapsed) => SafeInvoke(() =>
@@ -666,6 +673,8 @@ namespace PLAShinyWarper
                 if (SelectedOutbreak() is { } o) await TeleportSafeAsync(o.Position);
             }));
             tool.Controls.Add(MakeBtn("Copy spawner.json", 130, (_, _) => CopySelectedOutbreakSpawnerJson()));
+            _btnOutbreakTrace = MakeBtn("Record MMO Trace", 138, async (_, _) => await ToggleOutbreakTraceAsync());
+            tool.Controls.Add(_btnOutbreakTrace);
             _chkOutbreakPermuteOnScan = new CheckBox { Text = "Permute on Scan", AutoSize = true, Margin = new Padding(8, 6, 4, 0) };
             tool.Controls.Add(_chkOutbreakPermuteOnScan);
             tool.Controls.Add(new Label { Text = "Filter:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
@@ -1031,7 +1040,7 @@ namespace PLAShinyWarper
             optRow.Controls.Add(_numRevMaxRolls);
             optRow.Controls.Add(new Label { Text = "Mode:", AutoSize = true, Margin = new Padding(8, 7, 2, 0) });
             _cmbRevMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(130), Margin = new Padding(0, 4, 4, 0) };
-            _cmbRevMode.Items.AddRange(Enum.GetNames<SpawnerType>());
+            _cmbRevMode.Items.AddRange(["MultiSpawn", "All", "SingleSpawn", "MixedSpawn"]);
             _cmbRevMode.SelectedIndex = 0;
             optRow.Controls.Add(_cmbRevMode);
             optRow.Controls.Add(MakeBtn("Add .pa8...", 86, (_, _) => AddReverserFiles()));
@@ -1190,6 +1199,11 @@ namespace PLAShinyWarper
             _livePollTimer.Stop();
             _chkAutoPoll.Checked = false;
             _bot.Stop();
+            if (_mmoTracer.IsRecording)
+            {
+                try { await _mmoTracer.StopAndSaveAsync(); } catch { }
+                ResetTraceButtonUI();
+            }
             await _conn.DisconnectAsync();
             UpdateConnectionUI();
         }
@@ -1512,7 +1526,7 @@ namespace PLAShinyWarper
                 var pathFilter = Enum.Parse<PermutePathFilter>(_cmbOutbreakPathFilter.SelectedItem?.ToString() ?? "FeasibleOnly");
                 int depth = (int)_numOutbreakDepth.Value;
                 _lblOutbreakStatus.Text = "Scanning...";
-                _outbreaks = await OutbreakScanner.ScanAllAsync(_conn, permute, mode, pathFilter, depth, msg => SafeInvoke(() => _lblOutbreakStatus.Text = msg));
+                _outbreaks = await OutbreakScanner.ScanAllAsync(_conn, permute, mode, pathFilter, depth, msg => SafeInvoke(() => _lblOutbreakStatus.Text = msg), currentArea: CurrentArea);
                 _dgvOutbreaks.DataSource = new BindingList<OutbreakEntry>(_outbreaks);
                 _lblOutbreakStatus.Text = $"Found {_outbreaks.Count} outbreaks.";
                 RebuildMapMarkers();
@@ -1524,6 +1538,77 @@ namespace PLAShinyWarper
             catch (Exception ex)
             {
                 _lblOutbreakStatus.Text = "Scan failed";
+                ShowErr(ex);
+            }
+        }
+
+        private void ResetTraceButtonUI()
+        {
+            _btnOutbreakTrace.Text = "Record MMO Trace";
+            _btnOutbreakTrace.UseVisualStyleBackColor = true;
+            _btnOutbreakTrace.ForeColor = SystemColors.ControlText;
+        }
+
+        private async Task ToggleOutbreakTraceAsync()
+        {
+            if (_mmoTracer.IsRecording)
+            {
+                string? saved = await _mmoTracer.StopAndSaveAsync();
+                ResetTraceButtonUI();
+                if (!string.IsNullOrEmpty(saved))
+                {
+                    try { Clipboard.SetText(saved); } catch { }
+                    MessageBox.Show(
+                        $"MMO trace saved ({_mmoTracer.EventCount} events):\n{saved}\n\nThe file path has been copied to your clipboard — please share this .txt file for troubleshooting.",
+                        "MMO Trace Saved",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                }
+                return;
+            }
+
+            if (!_conn.IsConnected)
+            {
+                MessageBox.Show("Connect to the Switch first.", "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            var o = SelectedOutbreak();
+            if (o is null)
+            {
+                MessageBox.Show("Scan outbreaks and select the outbreak row you want to trace first.", "No Outbreak Selected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                if (!_conn.HasSyncedTrainer)
+                    await SyncTrainerAsync(silent: true);
+
+                var mode = Enum.Parse<PermuteCriteriaMode>(_cmbOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
+                var pathFilter = Enum.Parse<PermutePathFilter>(_cmbOutbreakPathFilter.SelectedItem?.ToString() ?? "FeasibleOnly");
+                int depth = (int)_numOutbreakDepth.Value;
+
+                bool seedUpdated = false;
+                if (o.LiveSpawnerGroupId == null)
+                    seedUpdated = await OutbreakScanner.ReconcileSingleEntryAsync(_conn, o, CurrentArea);
+
+                if (o.PermuteLines.Count == 0 || seedUpdated)
+                {
+                    _lblOutbreakStatus.Text = $"Permuting {o.SpeciesName} before starting trace...";
+                    await OutbreakScanner.PermuteSingleOutbreakAsync(o, mode, pathFilter, depth);
+                    _dgvOutbreaks.Refresh();
+                    ShowOutbreakDetail(o);
+                }
+
+                _mmoTracer.Start(_conn, o, CurrentArea, mode, pathFilter, depth);
+                _btnOutbreakTrace.Text = "Stop Trace & Save";
+                _btnOutbreakTrace.BackColor = Color.FromArgb(220, 38, 38);
+                _btnOutbreakTrace.ForeColor = Color.White;
+            }
+            catch (Exception ex)
+            {
+                ResetTraceButtonUI();
                 ShowErr(ex);
             }
         }
@@ -1546,6 +1631,8 @@ namespace PLAShinyWarper
             {
                 if (_conn.IsConnected && !_conn.HasSyncedTrainer)
                     await SyncTrainerAsync(silent: true);
+                if (_conn.IsConnected && o.LiveSpawnerGroupId == null)
+                    await OutbreakScanner.ReconcileSingleEntryAsync(_conn, o, CurrentArea);
                 var mode = Enum.Parse<PermuteCriteriaMode>(_cmbOutbreakCriteria.SelectedItem?.ToString() ?? "Shiny");
                 var pathFilter = Enum.Parse<PermutePathFilter>(_cmbOutbreakPathFilter.SelectedItem?.ToString() ?? "FeasibleOnly");
                 int depth = (int)_numOutbreakDepth.Value;
