@@ -14,6 +14,8 @@ public enum MapMarkerKind
     Outbreak,
     MMO,
     Distortion,
+    Tree,
+    Crystal,
     Shiny,
     ShinyAlpha,
 }
@@ -46,7 +48,10 @@ public sealed class HisuiMapControl : Control
 
     private readonly ToolTip _toolTip = new() { AutoPopDelay = 8000, InitialDelay = 120, ReshowDelay = 60 };
     private readonly ContextMenuStrip _menu = new();
+    private readonly ToolStripMenuItem _tpHereItem;
 
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool CanTeleport { get; set; }
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ShowRegular { get; set; } = true;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
@@ -55,6 +60,8 @@ public sealed class HisuiMapControl : Control
     public bool ShowOutbreaks { get; set; } = true;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ShowDistortions { get; set; } = true;
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool ShowTrees { get; set; } = true;
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public bool ShowShinies { get; set; } = true;
 
@@ -68,9 +75,11 @@ public sealed class HisuiMapControl : Control
         ForeColor = Color.Gainsboro;
         Cursor = Cursors.Cross;
 
-        var tpHere = new ToolStripMenuItem("Teleport Here");
-        tpHere.Click += (_, _) =>
+        _tpHereItem = new ToolStripMenuItem("Teleport Here");
+        _tpHereItem.Click += (_, _) =>
         {
+            if (!CanTeleport)
+                return;
             if (_selected is not null)
                 TeleportRequested?.Invoke(_selected.Position);
             else if (_lastRightClickWorld.HasValue)
@@ -78,9 +87,14 @@ public sealed class HisuiMapControl : Control
         };
         var resetView = new ToolStripMenuItem("Reset Zoom / Pan");
         resetView.Click += (_, _) => ResetView();
-        _menu.Items.Add(tpHere);
+        _menu.Items.Add(_tpHereItem);
         _menu.Items.Add(new ToolStripSeparator());
         _menu.Items.Add(resetView);
+        _menu.Opening += (_, _) =>
+        {
+            _tpHereItem.Enabled = CanTeleport;
+            _tpHereItem.Text = CanTeleport ? "Teleport Here" : "Teleport Here (Not Connected)";
+        };
         ContextMenuStrip = _menu;
     }
 
@@ -130,9 +144,21 @@ public sealed class HisuiMapControl : Control
         Invalidate();
     }
 
+    private float GetBaseSide() => Math.Max(64f, Math.Min(Width, Height) - 8f);
+
+    private void ClampPan()
+    {
+        float side = GetBaseSide() * _zoom;
+        float maxPanX = Math.Max(0f, (side - (Width - 8f)) / 2f);
+        float maxPanY = Math.Max(0f, (side - (Height - 8f)) / 2f);
+        _pan = new PointF(
+            Math.Clamp(_pan.X, -maxPanX, maxPanX),
+            Math.Clamp(_pan.Y, -maxPanY, maxPanY));
+    }
+
     private RectangleF GetMapRect()
     {
-        float side = Math.Max(64f, Math.Min(Width - 16f, Height - 16f)) * _zoom;
+        float side = GetBaseSide() * _zoom;
         float x = (Width - side) / 2f + _pan.X;
         float y = (Height - side) / 2f + _pan.Y;
         return new RectangleF(x, y, side, side);
@@ -159,19 +185,22 @@ public sealed class HisuiMapControl : Control
         MapMarkerKind.StaticAlpha or MapMarkerKind.Legend => ShowAlphas,
         MapMarkerKind.Outbreak or MapMarkerKind.MMO => ShowOutbreaks,
         MapMarkerKind.Distortion => ShowDistortions,
+        MapMarkerKind.Tree or MapMarkerKind.Crystal => ShowTrees,
         _ => ShowRegular,
     };
 
     private static int GetDrawPriority(MapMarkerKind kind) => kind switch
     {
         MapMarkerKind.Regular => 0,
-        MapMarkerKind.Outbreak => 1,
-        MapMarkerKind.MMO => 2,
-        MapMarkerKind.Distortion => 3,
-        MapMarkerKind.StaticAlpha => 4,
-        MapMarkerKind.Legend => 5,
-        MapMarkerKind.Shiny => 6,
-        MapMarkerKind.ShinyAlpha => 7,
+        MapMarkerKind.Tree => 1,
+        MapMarkerKind.Crystal => 1,
+        MapMarkerKind.Outbreak => 2,
+        MapMarkerKind.MMO => 3,
+        MapMarkerKind.Distortion => 4,
+        MapMarkerKind.StaticAlpha => 5,
+        MapMarkerKind.Legend => 6,
+        MapMarkerKind.Shiny => 7,
+        MapMarkerKind.ShinyAlpha => 8,
         _ => 0,
     };
 
@@ -179,6 +208,7 @@ public sealed class HisuiMapControl : Control
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.InterpolationMode = InterpolationMode.HighQualityBilinear;
         g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
         g.Clear(BackColor);
 
@@ -258,6 +288,8 @@ public sealed class HisuiMapControl : Control
             MapMarkerKind.MMO => 7.0f,
             MapMarkerKind.Outbreak => 6.5f,
             MapMarkerKind.Distortion => 8.0f,
+            MapMarkerKind.Tree => 5.5f,
+            MapMarkerKind.Crystal => 5.5f,
             _ => 3.8f,
         };
         if (hovered) r += 2f;
@@ -283,6 +315,8 @@ public sealed class HisuiMapControl : Control
             MapMarkerKind.MMO => Color.FromArgb(235, 59, 130, 246),
             MapMarkerKind.Outbreak => Color.FromArgb(235, 34, 197, 94),
             MapMarkerKind.Distortion => Color.FromArgb(215, 168, 85, 247),
+            MapMarkerKind.Tree => Color.FromArgb(230, 16, 185, 129),
+            MapMarkerKind.Crystal => Color.FromArgb(230, 34, 211, 238),
             _ => Color.FromArgb(145, 148, 163, 184),
         };
 
@@ -316,19 +350,46 @@ public sealed class HisuiMapControl : Control
             ("Legend", Color.FromArgb(192, 132, 252)),
             ("MO/MMO", Color.FromArgb(59, 130, 246)),
             ("Distortion", Color.FromArgb(168, 85, 247)),
+            ("Tree", Color.FromArgb(16, 185, 129)),
+            ("Ore", Color.FromArgb(34, 211, 238)),
         };
 
-        float x = 10f;
-        float y = Height - 24f;
-        using var bg = new SolidBrush(Color.FromArgb(170, 15, 20, 28));
-        g.FillRectangle(bg, 4, Height - 28, Width - 8, 24);
         using var font = new Font("Segoe UI", 7.5f, FontStyle.Regular);
-        foreach (var (label, color) in items)
+        float maxRight = Math.Max(80f, Width - 10f);
+        int rows = 1;
+        float testX = 10f;
+        var itemWidths = new float[items.Length];
+        for (int i = 0; i < items.Length; i++)
         {
+            float w = g.MeasureString(items[i].Label, font).Width + 24f;
+            itemWidths[i] = w;
+            if (testX > 10f && testX + w > maxRight)
+            {
+                rows++;
+                testX = 10f;
+            }
+            testX += w;
+        }
+
+        int barHeight = rows > 1 ? 42 : 24;
+        float barTop = Height - barHeight - 4f;
+        using var bg = new SolidBrush(Color.FromArgb(170, 15, 20, 28));
+        g.FillRectangle(bg, 4, barTop, Width - 8, barHeight);
+
+        float x = 10f;
+        float y = barTop + 4f;
+        for (int i = 0; i < items.Length; i++)
+        {
+            if (x > 10f && x + itemWidths[i] > maxRight)
+            {
+                x = 10f;
+                y += 18f;
+            }
+            var (label, color) = items[i];
             using var b = new SolidBrush(color);
             g.FillEllipse(b, x, y + 3, 9, 9);
             g.DrawString(label, font, Brushes.Gainsboro, x + 12, y);
-            x += g.MeasureString(label, font).Width + 24f;
+            x += itemWidths[i];
         }
     }
 
@@ -373,17 +434,42 @@ public sealed class HisuiMapControl : Control
         return best;
     }
 
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        ClampPan();
+        Invalidate();
+    }
+
     protected override void OnMouseWheel(MouseEventArgs e)
     {
         base.OnMouseWheel(e);
+        var oldRect = GetMapRect();
+        float u = oldRect.Width > 0 ? (e.X - oldRect.X) / oldRect.Width : 0.5f;
+        float v = oldRect.Height > 0 ? (e.Y - oldRect.Y) / oldRect.Height : 0.5f;
+
         float factor = e.Delta > 0 ? 1.15f : 1f / 1.15f;
-        _zoom = Math.Clamp(_zoom * factor, 0.7f, 6.0f);
+        float newZoom = Math.Clamp(_zoom * factor, 1.0f, 8.0f);
+        if (MathF.Abs(newZoom - _zoom) < 1e-5f)
+            return;
+
+        _zoom = newZoom;
+        float newSide = GetBaseSide() * _zoom;
+        float newX = e.X - u * newSide;
+        float newY = e.Y - v * newSide;
+        _pan = new PointF(newX - (Width - newSide) / 2f, newY - (Height - newSide) / 2f);
+        ClampPan();
+
+        if (e is HandledMouseEventArgs hme)
+            hme.Handled = true;
         Invalidate();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
+        if (!Focused && CanFocus)
+            Focus();
         var rect = GetMapRect();
         if (e.Button == MouseButtons.Middle || (e.Button == MouseButtons.Left && ModifierKeys.HasFlag(Keys.Space)))
         {
@@ -428,6 +514,7 @@ public sealed class HisuiMapControl : Control
         if (_dragging)
         {
             _pan = new PointF(_panStart.X + (e.X - _dragStart.X), _panStart.Y + (e.Y - _dragStart.Y));
+            ClampPan();
             Invalidate();
             return;
         }
@@ -464,7 +551,8 @@ public sealed class HisuiMapControl : Control
         {
             _selected = hit;
             MarkerSelected?.Invoke(hit);
-            TeleportRequested?.Invoke(hit.Position);
+            if (CanTeleport)
+                TeleportRequested?.Invoke(hit.Position);
         }
     }
 

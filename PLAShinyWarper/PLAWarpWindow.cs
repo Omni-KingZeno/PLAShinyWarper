@@ -23,6 +23,9 @@ namespace PLAShinyWarper
         private List<OutbreakEntry> _outbreaks = [];
         private List<LiveSpawnEntry> _distortions = [];
         private List<BattleWildEntry> _battleWilds = [];
+        private List<LandmarkNode> _treeCatalogEntries = [];
+        private List<LandmarkLiveEntry> _treeLiveEntries = [];
+        private bool _plotTreesOnMap;
         private LiveSpawnEntry? _latestShiny;
 
         private readonly System.Windows.Forms.Timer _livePollTimer = new() { Interval = 2000 };
@@ -131,6 +134,39 @@ namespace PLAShinyWarper
         private PictureBox _picBattleSprite = null!;
         private Label _lblBattleDetail = null!;
 
+        // Tab 7: Trees & Landmarks
+        private ComboBox _cmbTreeViewMode = null!;
+        private ComboBox _cmbTreeKindFilter = null!;
+        private ComboBox _cmbTreeSpeciesFilter = null!;
+        private CheckBox _chkTreeShakingOnly = null!;
+        private CheckBox _chkTreeShinyOnly = null!;
+        private CheckBox _chkTreeLookahead = null!;
+        private NumericUpDown _numTreeMaxAdv = null!;
+        private Button _btnTreeScanRam = null!;
+        private Button _btnTreeTeleport = null!;
+        private Button _btnTreePlotMap = null!;
+        private Label _lblTreeStatus = null!;
+        private DataGridView _dgvTrees = null!;
+        private PictureBox _picTreeSprite = null!;
+        private RichTextBox _rtbTreeDetail = null!;
+        private bool _updatingTreeFilters;
+        private readonly List<Control> _liveControls = [];
+
+        private T RequireConnection<T>(T ctrl) where T : Control
+        {
+            _liveControls.Add(ctrl);
+            return ctrl;
+        }
+
+        private bool EnsureConnected(bool silent = false)
+        {
+            if (_conn.IsConnected)
+                return true;
+            if (!silent)
+                MessageBox.Show("Connect to a Switch first.", "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return false;
+        }
+
         public PLAWarpWindow()
         {
             InitializeComponent();
@@ -141,6 +177,7 @@ namespace PLAShinyWarper
             SuspendLayout();
             BuildDashboard();
             ResumeLayout(true);
+            UpdateConnectionUI();
 
             Load += OnFormLoaded;
             FormClosing += (_, _) =>
@@ -200,6 +237,7 @@ namespace PLAShinyWarper
             _map.SetArea(CurrentArea);
             UpdateCampDefaultText();
             UpdateMultiInfo();
+            RefreshTreeCatalog();
         }
 
         private HisuiArea CurrentArea => _cmbArea.SelectedIndex >= 0 ? (HisuiArea)_cmbArea.SelectedIndex : HisuiArea.ObsidianFieldlands;
@@ -228,6 +266,7 @@ namespace PLAShinyWarper
             _tabs.TabPages.Add(BuildHunterTab());
             _tabs.TabPages.Add(BuildMultiDistortionTab());
             _tabs.TabPages.Add(BuildReverserBattleTab());
+            _tabs.TabPages.Add(BuildTreesLandmarksTab());
 
             root.Controls.Add(_tabs, 0, 2);
             Controls.Add(root);
@@ -299,10 +338,12 @@ namespace PLAShinyWarper
             {
                 _map.SetArea(CurrentArea);
                 UpdateCampDefaultText();
+                _conn.ClearLandmarkCache();
+                RefreshTreeCatalog();
             };
             panel.Controls.Add(_cmbArea);
 
-            _btnSyncTrainer = MakeBtn("Sync Dex & Charm", 125, async (_, _) => await SyncTrainerAsync());
+            _btnSyncTrainer = RequireConnection(MakeBtn("Sync Dex & Charm", 125, async (_, _) => await SyncTrainerAsync()));
             panel.Controls.Add(_btnSyncTrainer);
 
             _lblTrainer = new Label { Text = "Dex: Not synced", AutoSize = true, Margin = new Padding(6, 7, 10, 0), ForeColor = Color.FromArgb(51, 65, 85) };
@@ -316,7 +357,7 @@ namespace PLAShinyWarper
             _numTpYOffset = new NumericUpDown { DecimalPlaces = 1, Increment = 0.5M, Minimum = -10, Maximum = 50, Value = 2.0M, Width = S(64), Margin = new Padding(0, 4, 8, 0) };
             panel.Controls.Add(_numTpYOffset);
 
-            _chkInvincible = new CheckBox { Text = "Invincible", AutoSize = true, Margin = new Padding(4, 6, 4, 0) };
+            _chkInvincible = RequireConnection(new CheckBox { Text = "Invincible", AutoSize = true, Margin = new Padding(4, 6, 4, 0) });
             _chkInvincible.CheckedChanged += async (_, _) =>
             {
                 if (!_conn.IsConnected) return;
@@ -366,11 +407,11 @@ namespace PLAShinyWarper
                 Margin = Padding.Empty,
             };
             var btnJump = MakeBtn("Jump to Live Shinies", 145, (_, _) => { _tabs.SelectedIndex = 1; _chkShiniesOnly.Checked = true; });
-            var btnTp = MakeBtn("Teleport to Latest Shiny", 160, async (_, _) =>
+            var btnTp = RequireConnection(MakeBtn("Teleport to Latest Shiny", 160, async (_, _) =>
             {
                 if (_latestShiny is not null)
                     await TeleportSafeAsync(_latestShiny.Position);
-            });
+            }));
             var btnDismiss = MakeBtn("×", 28, (_, _) => _pnlShinyBanner.Visible = false);
             btnDismiss.MinimumSize = new Size(S(30), S(26));
             btnDismiss.Padding = new Padding(S(4), S(2), S(4), S(2));
@@ -412,24 +453,24 @@ namespace PLAShinyWarper
             leftLayout.Controls.Add(_lstPositions, 0, 0);
 
             var posBtns = MakeWrapFlow(new Padding(0, 4, 0, 4));
-            posBtns.Controls.Add(MakeBtn("Save Current Pos", 130, async (_, _) => await SaveCurrentPosAsync()));
-            posBtns.Controls.Add(MakeBtn("Load Selected", 110, async (_, _) => await LoadSelectedPosAsync()));
+            posBtns.Controls.Add(RequireConnection(MakeBtn("Save Current Pos", 130, async (_, _) => await SaveCurrentPosAsync())));
+            posBtns.Controls.Add(RequireConnection(MakeBtn("Load Selected", 110, async (_, _) => await LoadSelectedPosAsync())));
             posBtns.Controls.Add(MakeBtn("Delete Selected", 115, (_, _) => DeleteSelectedPos()));
-            posBtns.Controls.Add(MakeBtn("Read Pos", 85, async (_, _) => await RefreshPlayerPosAsync()));
+            posBtns.Controls.Add(RequireConnection(MakeBtn("Read Pos", 85, async (_, _) => await RefreshPlayerPosAsync())));
             leftLayout.Controls.Add(posBtns, 0, 1);
 
             var dpad = new GroupBox { Text = "Free Warp D-Pad", Dock = DockStyle.Fill, Padding = new Padding(8) };
             var dpadFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true, Margin = Padding.Empty };
             dpadFlow.Controls.Add(new Label { Text = "Step:", AutoSize = true, Margin = new Padding(2, 8, 2, 0) });
-            _numStep = new NumericUpDown { Minimum = 1, Maximum = 200, Value = 10, Width = S(66), Margin = new Padding(0, 5, 12, 0) };
+            _numStep = RequireConnection(new NumericUpDown { Minimum = 1, Maximum = 200, Value = 10, Width = S(66), Margin = new Padding(0, 5, 12, 0) });
             dpadFlow.Controls.Add(_numStep);
-            dpadFlow.Controls.Add(MakeBtn("▲ N (Z-)", 80, async (_, _) => await NudgeAsync(0, -(float)_numStep.Value)));
-            dpadFlow.Controls.Add(MakeBtn("▼ S (Z+)", 80, async (_, _) => await NudgeAsync(0, (float)_numStep.Value)));
-            dpadFlow.Controls.Add(MakeBtn("◄ W (X-)", 80, async (_, _) => await NudgeAsync(-(float)_numStep.Value, 0)));
-            dpadFlow.Controls.Add(MakeBtn("► E (X+)", 80, async (_, _) => await NudgeAsync((float)_numStep.Value, 0)));
-            dpadFlow.Controls.Add(MakeBtn("Up (Y+)", 75, async (_, _) => await NudgeYAsync((float)_numStep.Value)));
-            dpadFlow.Controls.Add(MakeBtn("Down (Y-)", 80, async (_, _) => await NudgeYAsync(-(float)_numStep.Value)));
-            dpadFlow.Controls.Add(MakeBtn("Warp to Area Camp", 135, async (_, _) => await TeleportSafeAsync(PLAOffsets.GetDefaultCampCoords(CurrentArea))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("▲ N (Z-)", 80, async (_, _) => await NudgeAsync(0, -(float)_numStep.Value))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("▼ S (Z+)", 80, async (_, _) => await NudgeAsync(0, (float)_numStep.Value))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("◄ W (X-)", 80, async (_, _) => await NudgeAsync(-(float)_numStep.Value, 0))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("► E (X+)", 80, async (_, _) => await NudgeAsync((float)_numStep.Value, 0))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("Up (Y+)", 75, async (_, _) => await NudgeYAsync((float)_numStep.Value))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("Down (Y-)", 80, async (_, _) => await NudgeYAsync(-(float)_numStep.Value))));
+            dpadFlow.Controls.Add(RequireConnection(MakeBtn("Warp to Area Camp", 135, async (_, _) => await TeleportSafeAsync(PLAOffsets.GetDefaultCampCoords(CurrentArea)))));
             dpad.Controls.Add(dpadFlow);
             leftLayout.Controls.Add(dpad, 0, 2);
 
@@ -450,14 +491,14 @@ namespace PLAShinyWarper
 
             var timeRow = MakeWrapFlow();
             timeRow.Controls.Add(new Label { Text = "H:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
-            _numHour = new NumericUpDown { Minimum = 0, Maximum = 23, Value = 12, Width = S(58) };
+            _numHour = RequireConnection(new NumericUpDown { Minimum = 0, Maximum = 23, Value = 12, Width = S(58) });
             _numHour.ValueChanged += (_, _) => _lblTimePeriod.Text = GameTime.GetPeriodName((int)_numHour.Value);
             timeRow.Controls.Add(_numHour);
             timeRow.Controls.Add(new Label { Text = "M:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
-            _numMinute = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = S(58) };
+            _numMinute = RequireConnection(new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = S(58) });
             timeRow.Controls.Add(_numMinute);
             timeRow.Controls.Add(new Label { Text = "S:", AutoSize = true, Margin = new Padding(6, 7, 2, 0) });
-            _numSecond = new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = S(58) };
+            _numSecond = RequireConnection(new NumericUpDown { Minimum = 0, Maximum = 59, Value = 0, Width = S(58) });
             timeRow.Controls.Add(_numSecond);
             _lblTimePeriod = new Label { Text = "Midday", AutoSize = true, Margin = new Padding(10, 7, 0, 0), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
             timeRow.Controls.Add(_lblTimePeriod);
@@ -465,19 +506,19 @@ namespace PLAShinyWarper
 
             var timeBtns = MakeWrapFlow();
             timeBtns.Margin = new Padding(0, 4, 0, 4);
-            timeBtns.Controls.Add(MakeBtn("Read Time", 88, async (_, _) => await ReadTimeAsync()));
-            timeBtns.Controls.Add(MakeBtn("Set Time", 82, async (_, _) => await SetTimeAsync((int)_numHour.Value, (int)_numMinute.Value, (int)_numSecond.Value)));
-            timeBtns.Controls.Add(MakeBtn("Morning", 72, async (_, _) => await ApplyTimePresetAsync(6, 0, 0)));
-            timeBtns.Controls.Add(MakeBtn("Midday", 68, async (_, _) => await ApplyTimePresetAsync(12, 0, 0)));
-            timeBtns.Controls.Add(MakeBtn("Evening", 70, async (_, _) => await ApplyTimePresetAsync(19, 0, 0)));
-            timeBtns.Controls.Add(MakeBtn("Night", 62, async (_, _) => await ApplyTimePresetAsync(22, 0, 0)));
+            timeBtns.Controls.Add(RequireConnection(MakeBtn("Read Time", 88, async (_, _) => await ReadTimeAsync())));
+            timeBtns.Controls.Add(RequireConnection(MakeBtn("Set Time", 82, async (_, _) => await SetTimeAsync((int)_numHour.Value, (int)_numMinute.Value, (int)_numSecond.Value))));
+            timeBtns.Controls.Add(RequireConnection(MakeBtn("Morning", 72, async (_, _) => await ApplyTimePresetAsync(6, 0, 0))));
+            timeBtns.Controls.Add(RequireConnection(MakeBtn("Midday", 68, async (_, _) => await ApplyTimePresetAsync(12, 0, 0))));
+            timeBtns.Controls.Add(RequireConnection(MakeBtn("Evening", 70, async (_, _) => await ApplyTimePresetAsync(19, 0, 0))));
+            timeBtns.Controls.Add(RequireConnection(MakeBtn("Night", 62, async (_, _) => await ApplyTimePresetAsync(22, 0, 0))));
             envLayout.Controls.Add(timeBtns, 0, 1);
 
             _lblWeather = new Label { Text = "Weather:", AutoSize = true, Margin = new Padding(2, 4, 2, 2), Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
             envLayout.Controls.Add(_lblWeather, 0, 2);
 
             var weatherRow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true, Margin = Padding.Empty };
-            _cmbWeather = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(180), Margin = new Padding(0, 4, 6, 0) };
+            _cmbWeather = RequireConnection(new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(180), Margin = new Padding(0, 4, 6, 0) });
             _cmbWeather.Items.AddRange(new object[]
             {
                 new WeatherOption(WeatherType.Natural, "Natural (Clear Override)"),
@@ -492,8 +533,8 @@ namespace PLAShinyWarper
             });
             _cmbWeather.SelectedIndex = 1;
             weatherRow.Controls.Add(_cmbWeather);
-            weatherRow.Controls.Add(MakeBtn("Read Weather", 102, async (_, _) => await ReadWeatherAsync()));
-            weatherRow.Controls.Add(MakeBtn("Set Weather", 95, async (_, _) => await SetWeatherAsync()));
+            weatherRow.Controls.Add(RequireConnection(MakeBtn("Read Weather", 102, async (_, _) => await ReadWeatherAsync())));
+            weatherRow.Controls.Add(RequireConnection(MakeBtn("Set Weather", 95, async (_, _) => await SetWeatherAsync())));
             envLayout.Controls.Add(weatherRow, 0, 3);
 
             grpEnv.Controls.Add(envLayout);
@@ -501,8 +542,13 @@ namespace PLAShinyWarper
 
             var grpQuick = new GroupBox { Text = "World Actions", Dock = DockStyle.Fill, Padding = new Padding(8) };
             var quickFlow = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.LeftToRight, WrapContents = true, AutoScroll = true, Margin = Padding.Empty };
-            quickFlow.Controls.Add(MakeBtn("Trigger Space-Time Distortion", 210, async (_, _) => await TriggerDistortionSafeAsync()));
-            quickFlow.Controls.Add(MakeBtn("Detach Virtual Controller", 180, async (_, _) => { await _conn.DetachControllerAsync(); }));
+            quickFlow.Controls.Add(RequireConnection(MakeBtn("Trigger Space-Time Distortion", 210, async (_, _) => await TriggerDistortionSafeAsync())));
+            quickFlow.Controls.Add(RequireConnection(MakeBtn("Detach Virtual Controller", 180, async (_, _) =>
+            {
+                if (!EnsureConnected()) return;
+                try { await _conn.DetachControllerAsync(); }
+                catch (Exception ex) { ShowErr(ex); }
+            })));
             grpQuick.Controls.Add(quickFlow);
             rightStack.Controls.Add(grpQuick, 0, 1);
 
@@ -517,7 +563,11 @@ namespace PLAShinyWarper
         private TabPage BuildLiveMapTab()
         {
             var page = new TabPage("Live Shinies & Map") { Padding = new Padding(6) };
-            var split = MakeSplit(0.45);
+            var split = new SplitContainer
+            {
+                Dock = DockStyle.Fill,
+                Orientation = Orientation.Vertical,
+            };
 
             // Left: Hisui Map
             var mapPanel = MakeSingleColTable(2);
@@ -537,7 +587,8 @@ namespace PLAShinyWarper
             mapToolbar.Controls.AddRange([chkReg, chkAlpha, chkOut, chkDist]);
             mapPanel.Controls.Add(mapToolbar, 0, 0);
 
-            _map = new HisuiMapControl { Dock = DockStyle.Fill };
+            var mapHost = new Panel { Dock = DockStyle.Fill, Margin = Padding.Empty, BackColor = Color.FromArgb(20, 24, 33) };
+            _map = new HisuiMapControl { Dock = DockStyle.None };
             _map.MarkerSelected += marker =>
             {
                 if (marker.Tag is LiveSpawnEntry live)
@@ -549,7 +600,52 @@ namespace PLAShinyWarper
                 }
             };
             _map.TeleportRequested += async pos => await TeleportSafeAsync(pos);
-            mapPanel.Controls.Add(_map, 0, 1);
+
+            void LayoutMapSquare()
+            {
+                int availW = mapHost.ClientSize.Width;
+                int availH = mapHost.ClientSize.Height;
+                if (availW <= 0 || availH <= 0) return;
+                int side = Math.Max(64, Math.Min(availW, availH));
+                int x = (availW - side) / 2;
+                int y = (availH - side) / 2;
+                _map.SetBounds(x, y, side, side);
+            }
+            mapHost.Controls.Add(_map);
+            mapHost.SizeChanged += (_, _) => LayoutMapSquare();
+            mapHost.Layout += (_, _) => LayoutMapSquare();
+            mapPanel.Controls.Add(mapHost, 0, 1);
+
+            bool userMovedSplitter = false;
+            bool adjustingSplitter = false;
+            void ApplySquareSplit()
+            {
+                if (userMovedSplitter || adjustingSplitter) return;
+                int minLeft = S(260);
+                int minRight = S(340);
+                int minNeeded = minLeft + minRight + split.SplitterWidth;
+                if (split.Width <= minNeeded || split.Height <= 0) return;
+                int desiredLeft = split.Height - mapToolbar.Height - 2;
+                int maxLeft = split.Width - minRight - split.SplitterWidth;
+                int target = Math.Clamp(desiredLeft, minLeft, maxLeft);
+                adjustingSplitter = true;
+                try
+                {
+                    split.Panel1MinSize = minLeft;
+                    split.Panel2MinSize = minRight;
+                    if (split.SplitterDistance != target)
+                        split.SplitterDistance = target;
+                }
+                finally
+                {
+                    adjustingSplitter = false;
+                }
+            }
+            split.SplitterMoving += (_, _) => { if (!adjustingSplitter) userMovedSplitter = true; };
+            split.SizeChanged += (_, _) => ApplySquareSplit();
+            split.VisibleChanged += (_, _) => ApplySquareSplit();
+            mapToolbar.SizeChanged += (_, _) => ApplySquareSplit();
+
             split.Panel1.Controls.Add(mapPanel);
 
             // Right: Toolbar + Detail Card + Grid
@@ -559,19 +655,19 @@ namespace PLAShinyWarper
             rightLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var tool = MakeWrapFlow(new Padding(0, 0, 0, 4));
-            tool.Controls.Add(MakeBtn("Scan Area Spawners", 140, async (_, _) => await ScanLiveSpawnersAsync()));
-            _chkAutoPoll = new CheckBox { Text = "Auto-Poll (2s)", AutoSize = true, Margin = new Padding(6, 6, 0, 0) };
-            _chkAutoPoll.CheckedChanged += (_, _) => _livePollTimer.Enabled = _chkAutoPoll.Checked;
+            tool.Controls.Add(RequireConnection(MakeBtn("Scan Area Spawners", 140, async (_, _) => await ScanLiveSpawnersAsync())));
+            _chkAutoPoll = RequireConnection(new CheckBox { Text = "Auto-Poll (2s)", AutoSize = true, Margin = new Padding(6, 6, 0, 0) });
+            _chkAutoPoll.CheckedChanged += (_, _) => _livePollTimer.Enabled = _chkAutoPoll.Checked && _conn.IsConnected;
             _chkLookahead = new CheckBox { Text = "Lookahead (120)", AutoSize = true, Margin = new Padding(6, 6, 0, 0) };
             _chkShiniesOnly = new CheckBox { Text = "Shinies Only", AutoSize = true, Margin = new Padding(6, 6, 0, 0) };
             _chkShiniesOnly.CheckedChanged += (_, _) => RefreshLiveGrid();
             _chkShowRegular = new CheckBox { Text = "Show Regular", Checked = true, AutoSize = true, Margin = new Padding(6, 6, 0, 0) };
             _chkShowRegular.CheckedChanged += (_, _) => RefreshLiveGrid();
             tool.Controls.AddRange([_chkAutoPoll, _chkLookahead, _chkShiniesOnly, _chkShowRegular]);
-            tool.Controls.Add(MakeBtn("Teleport Selected", 125, async (_, _) =>
+            tool.Controls.Add(RequireConnection(MakeBtn("Teleport Selected", 125, async (_, _) =>
             {
                 if (SelectedLiveEntry() is { } e) await TeleportSafeAsync(e.Position);
-            }));
+            })));
             tool.Controls.Add(MakeBtn("Save Coords", 96, (_, _) =>
             {
                 if (SelectedLiveEntry() is { } e) { _positions.Add(e.Position); SavePositions(); }
@@ -666,14 +762,14 @@ namespace PLAShinyWarper
             root.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
 
             var tool = MakeWrapFlow(new Padding(0, 0, 0, 4));
-            tool.Controls.Add(MakeBtn("Scan All Areas (MO + MMO)", 175, async (_, _) => await ScanOutbreaksAsync(_chkOutbreakPermuteOnScan.Checked)));
+            tool.Controls.Add(RequireConnection(MakeBtn("Scan All Areas (MO + MMO)", 175, async (_, _) => await ScanOutbreaksAsync(_chkOutbreakPermuteOnScan.Checked))));
             tool.Controls.Add(MakeBtn("Permute Selected", 125, async (_, _) => await PermuteSelectedOutbreakAsync()));
-            tool.Controls.Add(MakeBtn("Teleport Selected", 125, async (_, _) =>
+            tool.Controls.Add(RequireConnection(MakeBtn("Teleport Selected", 125, async (_, _) =>
             {
                 if (SelectedOutbreak() is { } o) await TeleportSafeAsync(o.Position);
-            }));
+            })));
             tool.Controls.Add(MakeBtn("Copy spawner.json", 130, (_, _) => CopySelectedOutbreakSpawnerJson()));
-            _btnOutbreakTrace = MakeBtn("Record MMO Trace", 138, async (_, _) => await ToggleOutbreakTraceAsync());
+            _btnOutbreakTrace = RequireConnection(MakeBtn("Record MMO Trace", 138, async (_, _) => await ToggleOutbreakTraceAsync()));
             tool.Controls.Add(_btnOutbreakTrace);
             _chkOutbreakPermuteOnScan = new CheckBox { Text = "Permute on Scan", AutoSize = true, Margin = new Padding(8, 6, 4, 0) };
             tool.Controls.Add(_chkOutbreakPermuteOnScan);
@@ -852,12 +948,12 @@ namespace PLAShinyWarper
 
             flow.Controls.Add(MakeLabeledRow("Camp Coords:", _txtCampCoords = new TextBox { Width = S(230) }));
             var campBtns = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight };
-            campBtns.Controls.Add(MakeBtn("Capture Camp", 105, async (_, _) => { try { _txtCampCoords.Text = (await _conn.GetPlayerPosAsync()).ToString(); } catch (Exception ex) { ShowErr(ex); } }));
+            campBtns.Controls.Add(RequireConnection(MakeBtn("Capture Camp", 105, async (_, _) => { if (!EnsureConnected()) return; try { _txtCampCoords.Text = (await _conn.GetPlayerPosAsync()).ToString(); } catch (Exception ex) { ShowErr(ex); } })));
             campBtns.Controls.Add(MakeBtn("Area Laventon + Gate", 145, (_, _) => UpdateCampDefaultText()));
             flow.Controls.Add(campBtns);
 
             flow.Controls.Add(MakeLabeledRow("Spawn Coords:", _txtSpawnCoords = new TextBox { Width = S(230) }));
-            flow.Controls.Add(MakeBtn("Capture Spawn", 110, async (_, _) => { try { _txtSpawnCoords.Text = (await _conn.GetPlayerPosAsync()).ToString(); } catch (Exception ex) { ShowErr(ex); } }));
+            flow.Controls.Add(RequireConnection(MakeBtn("Capture Spawn", 110, async (_, _) => { if (!EnsureConnected()) return; try { _txtSpawnCoords.Text = (await _conn.GetPlayerPosAsync()).ToString(); } catch (Exception ex) { ShowErr(ex); } })));
 
             _chkHuntTpOnMatch = new CheckBox { Text = "Teleport to match automatically", Checked = true, AutoSize = true };
             _chkHuntInvincible = new CheckBox { Text = "Enable Invincible patch while hunting", AutoSize = true };
@@ -866,11 +962,11 @@ namespace PLAShinyWarper
             flow.Controls.AddRange([_chkHuntTpOnMatch, _chkHuntInvincible, _chkHuntHomeOnMatch, _chkHuntRunToProf]);
 
             var ctrlBtns = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, WrapContents = true, FlowDirection = FlowDirection.LeftToRight, Margin = new Padding(0, 12, 0, 0) };
-            _btnHuntStart = MakeBtn("Start Bot", 100, (_, _) => StartBot());
+            _btnHuntStart = RequireConnection(MakeBtn("Start Bot", 100, (_, _) => StartBot()));
             _btnHuntStart.BackColor = Color.FromArgb(22, 163, 74);
             _btnHuntStart.ForeColor = Color.White;
-            _btnHuntStop = MakeBtn("Stop", 80, (_, _) => _bot.Stop());
-            _btnHuntContinue = MakeBtn("Continue", 90, (_, _) => _bot.Continue());
+            _btnHuntStop = RequireConnection(MakeBtn("Stop", 80, (_, _) => _bot.Stop()));
+            _btnHuntContinue = RequireConnection(MakeBtn("Continue", 90, (_, _) => _bot.Continue()));
             ctrlBtns.Controls.AddRange([_btnHuntStart, _btnHuntStop, _btnHuntContinue]);
             flow.Controls.Add(ctrlBtns);
 
@@ -940,7 +1036,7 @@ namespace PLAShinyWarper
             seedRow.Controls.Add(new Label { Text = "Grp:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
             _numMultiGroupId = new NumericUpDown { Minimum = 0, Maximum = 999, Value = 0, Width = S(64), Margin = new Padding(0, 4, 4, 0) };
             seedRow.Controls.Add(_numMultiGroupId);
-            seedRow.Controls.Add(MakeBtn("Read Seed", 78, async (_, _) => await ReadMultiSeedFromGameAsync()));
+            seedRow.Controls.Add(RequireConnection(MakeBtn("Read Seed", 78, async (_, _) => await ReadMultiSeedFromGameAsync())));
             _txtMultiSeed = new TextBox { Width = S(165), PlaceholderText = "Hex or decimal seed", Margin = new Padding(2, 4, 4, 0) };
             seedRow.Controls.Add(_txtMultiSeed);
             _cmbMultiCriteria = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(125), Margin = new Padding(0, 4, 4, 0) };
@@ -970,13 +1066,13 @@ namespace PLAShinyWarper
             dLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var dBtns = MakeWrapFlow(new Padding(0, 0, 0, 4));
-            dBtns.Controls.Add(MakeBtn("Scan Area Distortions", 150, async (_, _) => await ScanDistortionsAsync()));
-            dBtns.Controls.Add(MakeBtn("Trigger Instant Distortion", 170, async (_, _) => await TriggerDistortionSafeAsync()));
-            dBtns.Controls.Add(MakeBtn("Teleport Selected", 125, async (_, _) =>
+            dBtns.Controls.Add(RequireConnection(MakeBtn("Scan Area Distortions", 150, async (_, _) => await ScanDistortionsAsync())));
+            dBtns.Controls.Add(RequireConnection(MakeBtn("Trigger Instant Distortion", 170, async (_, _) => await TriggerDistortionSafeAsync())));
+            dBtns.Controls.Add(RequireConnection(MakeBtn("Teleport Selected", 125, async (_, _) =>
             {
                 if (_dgvDistortions.CurrentRow?.DataBoundItem is LiveSpawnEntry e)
                     await TeleportSafeAsync(e.Position);
-            }));
+            })));
             dLayout.Controls.Add(dBtns, 0, 0);
 
             _dgvDistortions = MakeGrid();
@@ -1026,11 +1122,11 @@ namespace PLAShinyWarper
 
             var srcRow = MakeWrapFlow(new Padding(0, 0, 0, 2));
             _rbRevFiles = new RadioButton { Text = ".pa8 Files", Checked = true, AutoSize = true };
-            _rbRevBattle = new RadioButton { Text = "Live Battle Wilds", AutoSize = true };
-            _rbRevBox = new RadioButton { Text = "Live Box:", AutoSize = true };
-            _numRevBox = new NumericUpDown { Minimum = 1, Maximum = 32, Value = 1, Width = S(56) };
-            _numRevStart = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 1, Width = S(56) };
-            _numRevCount = new NumericUpDown { Minimum = 1, Maximum = 30, Value = 4, Width = S(56) };
+            _rbRevBattle = RequireConnection(new RadioButton { Text = "Live Battle Wilds", AutoSize = true });
+            _rbRevBox = RequireConnection(new RadioButton { Text = "Live Box:", AutoSize = true });
+            _numRevBox = RequireConnection(new NumericUpDown { Minimum = 1, Maximum = 32, Value = 1, Width = S(56) });
+            _numRevStart = RequireConnection(new NumericUpDown { Minimum = 1, Maximum = 30, Value = 1, Width = S(56) });
+            _numRevCount = RequireConnection(new NumericUpDown { Minimum = 1, Maximum = 30, Value = 4, Width = S(56) });
             srcRow.Controls.AddRange([_rbRevFiles, _rbRevBattle, _rbRevBox, _numRevBox, new Label { Text = "Slot:", AutoSize = true, Margin = new Padding(4, 6, 0, 0) }, _numRevStart, new Label { Text = "Cnt:", AutoSize = true, Margin = new Padding(4, 6, 0, 0) }, _numRevCount]);
             rLayout.Controls.Add(srcRow, 0, 0);
 
@@ -1076,7 +1172,7 @@ namespace PLAShinyWarper
             bLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
             var bBtns = MakeWrapFlow(new Padding(0, 0, 0, 4));
-            bBtns.Controls.Add(MakeBtn("Read Battle Wilds", 130, async (_, _) => await ReadBattleWildsAsync()));
+            bBtns.Controls.Add(RequireConnection(MakeBtn("Read Battle Wilds", 130, async (_, _) => await ReadBattleWildsAsync())));
             bBtns.Controls.Add(MakeBtn("Dump Selected .pa8", 135, (_, _) => DumpSelectedBattleWild()));
             bLayout.Controls.Add(bBtns, 0, 0);
 
@@ -1154,6 +1250,7 @@ namespace PLAShinyWarper
 
         private async Task ConnectAsync()
         {
+            _btnConnect.Enabled = false;
             try
             {
                 if (_cmbProtocol.SelectedIndex == 0)
@@ -1192,6 +1289,7 @@ namespace PLAShinyWarper
                 await SyncTrainerAsync(silent: true);
             }
             catch (Exception ex) { ShowErr(ex); }
+            finally { UpdateConnectionUI(); }
         }
 
         private async Task DisconnectAsync()
@@ -1211,13 +1309,34 @@ namespace PLAShinyWarper
         private void UpdateConnectionUI()
         {
             bool connected = _conn.IsConnected;
+            _btnConnect.Enabled = !connected;
+            _cmbProtocol.Enabled = !connected;
+            _txtConnTarget.Enabled = !connected;
             _btnDisconnect.Enabled = connected;
+
+            foreach (var ctrl in _liveControls)
+                ctrl.Enabled = connected;
+
+            if (!connected)
+            {
+                if (_rbRevBattle.Checked || _rbRevBox.Checked)
+                    _rbRevFiles.Checked = true;
+                if (_chkInvincible.Checked)
+                    _chkInvincible.Checked = false;
+                if (_chkAutoPoll.Checked)
+                    _chkAutoPoll.Checked = false;
+            }
+
+            if (_map is not null)
+                _map.CanTeleport = connected;
+
             _lblStatus.Text = $"  {_conn.ConnectionLabel}  ";
             _lblStatus.BackColor = connected ? Color.FromArgb(22, 163, 74) : Color.FromArgb(148, 163, 184);
         }
 
         private async Task SyncTrainerAsync(bool silent = false)
         {
+            if (!EnsureConnected(silent)) return;
             try
             {
                 _lblTrainer.Text = "Syncing...";
@@ -1246,6 +1365,11 @@ namespace PLAShinyWarper
 
         private async Task TeleportSafeAsync(Vector3 pos)
         {
+            if (!_conn.IsConnected)
+            {
+                MessageBox.Show("Connect to a Switch first before teleporting.", "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                return;
+            }
             try
             {
                 await _conn.SetPlayerPosAsync(pos, TeleportYOffset);
@@ -1257,6 +1381,7 @@ namespace PLAShinyWarper
 
         private async Task NudgeAsync(float dx, float dz)
         {
+            if (!EnsureConnected()) return;
             try
             {
                 await _conn.MovePlayerAsync(dx, dz);
@@ -1267,6 +1392,7 @@ namespace PLAShinyWarper
 
         private async Task NudgeYAsync(float dy)
         {
+            if (!EnsureConnected()) return;
             try
             {
                 var pos = await _conn.GetPlayerPosAsync();
@@ -1278,6 +1404,7 @@ namespace PLAShinyWarper
 
         private async Task SaveCurrentPosAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 var pos = await _conn.GetPlayerPosAsync();
@@ -1336,6 +1463,7 @@ namespace PLAShinyWarper
 
         private async Task ReadTimeAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 var t = await _conn.GetTimeAsync();
@@ -1349,6 +1477,7 @@ namespace PLAShinyWarper
 
         private async Task SetTimeAsync(int h, int m, int s)
         {
+            if (!EnsureConnected()) return;
             try
             {
                 await _conn.SetTimeAsync(h, m, s);
@@ -1367,6 +1496,7 @@ namespace PLAShinyWarper
 
         private async Task ReadWeatherAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 var (w, forced) = await _conn.GetWeatherAsync();
@@ -1385,6 +1515,7 @@ namespace PLAShinyWarper
 
         private async Task SetWeatherAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 if (_cmbWeather.SelectedItem is WeatherOption opt)
@@ -1398,6 +1529,7 @@ namespace PLAShinyWarper
 
         private async Task TriggerDistortionSafeAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 await _conn.TriggerDistortionAsync();
@@ -1424,6 +1556,7 @@ namespace PLAShinyWarper
 
         private async Task ScanLiveSpawnersAsync(bool silentErrors = false)
         {
+            if (!EnsureConnected(silentErrors)) return;
             try
             {
                 if (_conn.IsConnected && !_conn.HasSyncedTrainer)
@@ -1513,11 +1646,51 @@ namespace PLAShinyWarper
                 });
             }
 
+            if (_plotTreesOnMap)
+            {
+                bool liveMode = _cmbTreeViewMode?.SelectedIndex == 1;
+                if (liveMode)
+                {
+                    foreach (var t in GetFilteredTreeLiveEntries())
+                    {
+                        if (!t.HasCoords) continue;
+                        var kind = t.IsShiny
+                            ? (t.IsAlpha ? MapMarkerKind.ShinyAlpha : MapMarkerKind.Shiny)
+                            : t.Kind == "Crystal" ? MapMarkerKind.Crystal : MapMarkerKind.Tree;
+                        markers.Add(new MapMarker
+                        {
+                            Position = t.Position,
+                            Label = $"{t.ShinyTag} {t.Kind} {t.Identifier} ({t.StateText})".Trim(),
+                            Detail = $"{t.SpeciesDisplay} | IVs {t.IVString} | {t.NatureName}",
+                            Kind = kind,
+                            Species = t.Species,
+                            Tag = t,
+                        });
+                    }
+                }
+                else
+                {
+                    foreach (var n in GetFilteredTreeCatalogEntries())
+                    {
+                        markers.Add(new MapMarker
+                        {
+                            Position = n.Position,
+                            Label = $"{n.Kind} {n.Identifier} ({n.RateText})",
+                            Detail = n.EncounterSummary,
+                            Kind = n.Kind == "Crystal" ? MapMarkerKind.Crystal : MapMarkerKind.Tree,
+                            Species = n.PossibleSpecies.FirstOrDefault(),
+                            Tag = n,
+                        });
+                    }
+                }
+            }
+
             _map.SetMarkers(markers);
         }
 
         private async Task ScanOutbreaksAsync(bool permute)
         {
+            if (!EnsureConnected()) return;
             try
             {
                 if (_conn.IsConnected && !_conn.HasSyncedTrainer)
@@ -1723,6 +1896,7 @@ namespace PLAShinyWarper
 
         private async Task ReadMultiSeedFromGameAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 int groupId = (int)_numMultiGroupId.Value;
@@ -1791,6 +1965,7 @@ namespace PLAShinyWarper
 
         private async Task ScanDistortionsAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 _distortions = await LiveRadarScanner.ScanDistortionsAsync(_conn, CurrentArea);
@@ -1834,12 +2009,14 @@ namespace PLAShinyWarper
                 }
                 else if (_rbRevBattle.Checked)
                 {
+                    if (!EnsureConnected()) return;
                     var wilds = await _conn.ReadBattleWildsAsync();
                     if (wilds.Count == 0) { _txtRevResult.Text = "No active wild battle Pokémon found."; return; }
                     res = await SeedReverserService.FindSeedFromEntitiesAsync(wilds.Select(w => w.Entity), maxRolls, mode);
                 }
                 else
                 {
+                    if (!EnsureConnected()) return;
                     var pks = await _conn.ReadBoxRangeAsync((int)_numRevBox.Value - 1, (int)_numRevStart.Value - 1, (int)_numRevCount.Value);
                     if (pks.Count == 0) { _txtRevResult.Text = "No valid Pokémon found in that box range."; return; }
                     res = await SeedReverserService.FindSeedFromEntitiesAsync(pks, maxRolls, mode);
@@ -1857,6 +2034,7 @@ namespace PLAShinyWarper
 
         private async Task ReadBattleWildsAsync()
         {
+            if (!EnsureConnected()) return;
             try
             {
                 _battleWilds = await _conn.ReadBattleWildsAsync();
@@ -1975,5 +2153,456 @@ namespace PLAShinyWarper
 
         private static void ShowErr(Exception ex) =>
             MessageBox.Show(ExceptionUtil.FormatFull(ex), "PLAShinyWarper Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+
+        // ------------------------------------------------------------------
+        // TAB 7: Trees & Landmarks (Shaking Trees, Ores, Boxes, Snow Piles)
+        // ------------------------------------------------------------------
+        private TabPage BuildTreesLandmarksTab()
+        {
+            var page = new TabPage("Trees & Landmarks") { Padding = new Padding(8) };
+            var root = MakeSingleColTable(3);
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            // Row 0: Action buttons
+            var actions = MakeWrapFlow(new Padding(0, 0, 0, 4));
+            _btnTreeScanRam = RequireConnection(MakeBtn("Scan Live Trees (RAM)", 155, async (_, _) => await ScanLiveTreesAsync()));
+            actions.Controls.Add(_btnTreeScanRam);
+            actions.Controls.Add(MakeBtn("Load Save (main)", 125, (_, _) => LoadTreesFromSave()));
+            actions.Controls.Add(MakeBtn("Import allLandMarks.csv", 160, (_, _) => ImportLandMarksCsvDialog()));
+            _btnTreeTeleport = RequireConnection(MakeBtn("Teleport Selected", 125, async (_, _) => await TeleportSelectedTreeAsync()));
+            actions.Controls.Add(_btnTreeTeleport);
+            _btnTreePlotMap = MakeBtn("Plot on Map", 95, (_, _) => PlotTreesOnMap());
+            actions.Controls.Add(_btnTreePlotMap);
+            _lblTreeStatus = new Label
+            {
+                Text = "Ready — all 5 areas' landmark hashes bundled; browse catalog or scan live RAM (block 0x0A49F0EF).",
+                AutoSize = true,
+                Margin = new Padding(8, 7, 4, 0),
+                ForeColor = Color.FromArgb(51, 65, 85),
+            };
+            actions.Controls.Add(_lblTreeStatus);
+            root.Controls.Add(actions, 0, 0);
+
+            // Row 1: Filter toolbar
+            var filters = MakeWrapFlow(new Padding(0, 0, 0, 6));
+            filters.Controls.Add(new Label { Text = "View:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
+            _cmbTreeViewMode = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(200), Margin = new Padding(0, 4, 8, 0) };
+            _cmbTreeViewMode.Items.AddRange(["Map Catalog (All Trees & Ores)", "Live RAM / Save Scan"]);
+            _cmbTreeViewMode.SelectedIndex = 0;
+            _cmbTreeViewMode.SelectedIndexChanged += (_, _) =>
+            {
+                if (_updatingTreeFilters) return;
+                RebuildTreeSpeciesFilter();
+                RefreshTreeGrid();
+            };
+            filters.Controls.Add(_cmbTreeViewMode);
+
+            filters.Controls.Add(new Label { Text = "Type:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
+            _cmbTreeKindFilter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(96), Margin = new Padding(0, 4, 8, 0) };
+            _cmbTreeKindFilter.Items.AddRange(["All", "Tree", "Crystal", "Box", "Snow", "ItemOnly"]);
+            _cmbTreeKindFilter.SelectedIndex = 0;
+            _cmbTreeKindFilter.SelectedIndexChanged += (_, _) => { if (!_updatingTreeFilters) RefreshTreeGrid(); };
+            filters.Controls.Add(_cmbTreeKindFilter);
+
+            filters.Controls.Add(new Label { Text = "Species:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
+            _cmbTreeSpeciesFilter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(130), Margin = new Padding(0, 4, 8, 0) };
+            _cmbTreeSpeciesFilter.Items.Add("All");
+            _cmbTreeSpeciesFilter.SelectedIndex = 0;
+            _cmbTreeSpeciesFilter.SelectedIndexChanged += (_, _) => { if (!_updatingTreeFilters) RefreshTreeGrid(); };
+            filters.Controls.Add(_cmbTreeSpeciesFilter);
+
+            _chkTreeShakingOnly = new CheckBox { Text = "Shaking Only", AutoSize = true, Margin = new Padding(2, 6, 8, 0) };
+            _chkTreeShakingOnly.CheckedChanged += (_, _) => { if (!_updatingTreeFilters) RefreshTreeGrid(); };
+            filters.Controls.Add(_chkTreeShakingOnly);
+
+            _chkTreeShinyOnly = new CheckBox { Text = "Shiny Only", AutoSize = true, Margin = new Padding(2, 6, 8, 0) };
+            _chkTreeShinyOnly.CheckedChanged += (_, _) => { if (!_updatingTreeFilters) RefreshTreeGrid(); };
+            filters.Controls.Add(_chkTreeShinyOnly);
+
+            _chkTreeLookahead = new CheckBox { Text = "Lookahead", AutoSize = true, Margin = new Padding(2, 6, 4, 0) };
+            filters.Controls.Add(_chkTreeLookahead);
+            filters.Controls.Add(new Label { Text = "Adv:", AutoSize = true, Margin = new Padding(0, 7, 2, 0) });
+            _numTreeMaxAdv = new NumericUpDown { Minimum = 0, Maximum = 200, Value = 20, Width = S(58), Margin = new Padding(0, 4, 4, 0) };
+            filters.Controls.Add(_numTreeMaxAdv);
+            root.Controls.Add(filters, 0, 1);
+
+            // Row 2: Grid + Detail SplitContainer
+            var split = MakeSplit(0.65);
+
+            _dgvTrees = MakeGrid();
+            _dgvTrees.SelectionChanged += (_, _) => ShowSelectedTreeDetail();
+            _dgvTrees.CellDoubleClick += async (_, _) => await TeleportSelectedTreeAsync();
+            _dgvTrees.CellFormatting += (_, e) =>
+            {
+                if (e.RowIndex < 0 || e.RowIndex >= _dgvTrees.Rows.Count)
+                    return;
+                if (_dgvTrees.Rows[e.RowIndex].DataBoundItem is LandmarkLiveEntry live)
+                {
+                    if (live.IsArmed && live.IsShiny)
+                        _dgvTrees.Rows[e.RowIndex].DefaultCellStyle.BackColor = Color.FromArgb(254, 215, 170);
+                    else if (live.IsShiny)
+                        _dgvTrees.Rows[e.RowIndex].DefaultCellStyle.BackColor = Color.FromArgb(254, 249, 195);
+                    else if (live.IsArmed)
+                        _dgvTrees.Rows[e.RowIndex].DefaultCellStyle.BackColor = Color.FromArgb(220, 252, 231);
+                }
+            };
+            split.Panel1.Controls.Add(_dgvTrees);
+
+            var detailGrp = new GroupBox { Text = "Landmark Details", Dock = DockStyle.Fill, Padding = new Padding(8) };
+            var detailLayout = MakeSingleColTable(2);
+            detailLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            detailLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+
+            _picTreeSprite = new PictureBox
+            {
+                Width = S(96),
+                Height = S(96),
+                SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = Color.FromArgb(241, 245, 249),
+                BorderStyle = BorderStyle.FixedSingle,
+                Margin = new Padding(0, 0, 0, 6),
+            };
+            detailLayout.Controls.Add(_picTreeSprite, 0, 0);
+
+            _rtbTreeDetail = new RichTextBox
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                Font = new Font("Consolas", 8.75f),
+                BackColor = Color.FromArgb(18, 22, 30),
+                ForeColor = Color.FromArgb(226, 232, 240),
+                WordWrap = true,
+            };
+            detailLayout.Controls.Add(_rtbTreeDetail, 0, 1);
+            detailGrp.Controls.Add(detailLayout);
+            split.Panel2.Controls.Add(detailGrp);
+
+            root.Controls.Add(split, 0, 2);
+            page.Controls.Add(root);
+            return page;
+        }
+
+        private void RefreshTreeCatalog()
+        {
+            _treeCatalogEntries = LandmarkScanner.GetAreaCatalog(CurrentArea);
+            _treeLiveEntries = [];
+            int encNodes = _treeCatalogEntries.Count(n => n.HasEncounter);
+            int mapped = _treeCatalogEntries.Count(n => n.Field01Hash != 0);
+            _lblTreeStatus.Text = $"{PLAOffsets.GetAreaDisplayName(CurrentArea)}: {encNodes} tree/ore nodes ({_treeCatalogEntries.Count} total, {mapped} hash-mapped).";
+            RebuildTreeSpeciesFilter();
+            RefreshTreeGrid();
+        }
+
+        private void RebuildTreeSpeciesFilter()
+        {
+            if (_cmbTreeSpeciesFilter is null) return;
+            string prev = _cmbTreeSpeciesFilter.SelectedItem?.ToString() ?? "All";
+            var names = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            if (_cmbTreeViewMode.SelectedIndex == 1 && _treeLiveEntries.Count > 0)
+            {
+                foreach (var e in _treeLiveEntries)
+                    if (!string.IsNullOrEmpty(e.SpeciesName)) names.Add(e.SpeciesName);
+            }
+            else
+            {
+                foreach (var n in _treeCatalogEntries)
+                    foreach (ushort sp in n.PossibleSpecies)
+                        names.Add(SpeciesName.GetSpeciesName(sp, 2));
+            }
+
+            _updatingTreeFilters = true;
+            try
+            {
+                _cmbTreeSpeciesFilter.Items.Clear();
+                _cmbTreeSpeciesFilter.Items.Add("All");
+                foreach (string name in names)
+                    _cmbTreeSpeciesFilter.Items.Add(name);
+                int idx = _cmbTreeSpeciesFilter.Items.IndexOf(prev);
+                _cmbTreeSpeciesFilter.SelectedIndex = idx >= 0 ? idx : 0;
+            }
+            finally
+            {
+                _updatingTreeFilters = false;
+            }
+        }
+
+        private List<LandmarkNode> GetFilteredTreeCatalogEntries()
+        {
+            string kindFilter = _cmbTreeKindFilter.SelectedItem?.ToString() ?? "All";
+            string spFilter = _cmbTreeSpeciesFilter.SelectedItem?.ToString() ?? "All";
+
+            IEnumerable<LandmarkNode> q = _treeCatalogEntries;
+            if (kindFilter != "All")
+                q = q.Where(n => string.Equals(n.Kind, kindFilter, StringComparison.OrdinalIgnoreCase));
+            else
+                q = q.Where(n => n.HasEncounter);
+
+            if (spFilter != "All")
+                q = q.Where(n => n.PossibleSpecies.Any(sp => string.Equals(SpeciesName.GetSpeciesName(sp, 2), spFilter, StringComparison.OrdinalIgnoreCase)));
+
+            return q.OrderBy(n => n.Kind).ThenBy(n => n.Identifier).ToList();
+        }
+
+        private List<LandmarkLiveEntry> GetFilteredTreeLiveEntries()
+        {
+            string kindFilter = _cmbTreeKindFilter.SelectedItem?.ToString() ?? "All";
+            string spFilter = _cmbTreeSpeciesFilter.SelectedItem?.ToString() ?? "All";
+
+            IEnumerable<LandmarkLiveEntry> q = _treeLiveEntries;
+            if (kindFilter != "All")
+                q = q.Where(e => string.Equals(e.Kind, kindFilter, StringComparison.OrdinalIgnoreCase));
+            if (spFilter != "All")
+                q = q.Where(e => string.Equals(e.SpeciesName, spFilter, StringComparison.OrdinalIgnoreCase));
+            if (_chkTreeShakingOnly.Checked)
+                q = q.Where(e => e.IsArmed);
+            if (_chkTreeShinyOnly.Checked)
+                q = q.Where(e => e.IsShiny);
+
+            return q.ToList();
+        }
+
+        private void RefreshTreeGrid()
+        {
+            if (_dgvTrees is null) return;
+            bool liveMode = _cmbTreeViewMode.SelectedIndex == 1;
+
+            _dgvTrees.DataSource = null;
+            _dgvTrees.Columns.Clear();
+
+            if (liveMode)
+            {
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "★", DataPropertyName = "ShinyTag", Width = 32 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "State", DataPropertyName = "StateText", Width = 72 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Type", DataPropertyName = "Kind", Width = 68 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "ID", DataPropertyName = "Identifier", Width = 62 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Species", DataPropertyName = "SpeciesDisplay", Width = 128 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Rolls", DataPropertyName = "RollsText", Width = 54 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "IVs", DataPropertyName = "IVString", Width = 126 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Nature", DataPropertyName = "NatureName", Width = 72 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Next ★", DataPropertyName = "NextShinyText", Width = 62 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Coords", DataPropertyName = "CoordsText", Width = 132 });
+                _dgvTrees.DataSource = new BindingList<LandmarkLiveEntry>(GetFilteredTreeLiveEntries());
+            }
+            else
+            {
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Type", DataPropertyName = "Kind", Width = 68 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "ID", DataPropertyName = "Identifier", Width = 56 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Table", DataPropertyName = "EncounterTableName", Width = 128 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Rate", DataPropertyName = "RateText", Width = 48 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Encounters (Day/Sunny)", DataPropertyName = "EncounterSummary", Width = 280 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Coords", DataPropertyName = "CoordsText", Width = 132 });
+                _dgvTrees.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Hash", DataPropertyName = "HashHex", Width = 128 });
+                _dgvTrees.DataSource = new BindingList<LandmarkNode>(GetFilteredTreeCatalogEntries());
+            }
+
+            ShowSelectedTreeDetail();
+        }
+
+        private void ShowSelectedTreeDetail()
+        {
+            if (_rtbTreeDetail is null || _picTreeSprite is null) return;
+            var item = _dgvTrees.CurrentRow?.DataBoundItem;
+            if (item is LandmarkLiveEntry live)
+            {
+                _picTreeSprite.Image = live.Species != 0
+                    ? SpriteHelper.GetSprite(live.Species, 0, live.IsShiny, live.IsAlpha, 96)
+                    : null;
+
+                var sb = new StringBuilder();
+                sb.AppendLine($"=== {(live.IsShiny ? live.ShinyTag + " " : "")}{live.SpeciesDisplay} ===");
+                sb.AppendLine($"State:     {live.StateText} (roll {live.ActivationRoll} < {live.ActivationRate})");
+                sb.AppendLine($"Type:      {live.Kind}");
+                sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                sb.AppendLine($"Coords:    {live.CoordsText}");
+                sb.AppendLine($"Hash:      {live.HashHex}");
+                sb.AppendLine($"Seed:      {live.SeedHex}");
+                sb.AppendLine($"EC:        0x{live.EC:X8} | PID: 0x{live.PID:X8} (Xor {live.ShinyXor})");
+                sb.AppendLine($"Rolls:     {live.RollsText}");
+                sb.AppendLine($"IVs:       {live.IVString}");
+                sb.AppendLine($"Nature:    {live.NatureName} | Gender: {live.GenderText} | Ability: {live.Ability}");
+                if (live.NextShinyAdvance >= 0)
+                    sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                sb.AppendLine();
+                sb.AppendLine(live.Extra);
+                if (live.CatalogNode is { } node && node.HasEncounter)
+                {
+                    sb.AppendLine();
+                    sb.AppendLine($"Encounter Table ({node.EncounterTableName}):");
+                    sb.AppendLine("  " + node.EncounterSummary);
+                }
+                _rtbTreeDetail.Text = sb.ToString();
+            }
+            else if (item is LandmarkNode node)
+            {
+                ushort sp = node.PossibleSpecies.FirstOrDefault();
+                _picTreeSprite.Image = sp != 0 ? SpriteHelper.GetSprite(sp, 0, false, false, 96) : null;
+
+                var sb = new StringBuilder();
+                sb.AppendLine($"=== {node.Kind} #{node.Identifier} ({node.AreaName}) ===");
+                sb.AppendLine($"Coords:    {node.CoordsText}");
+                sb.AppendLine($"Table:     {(string.IsNullOrEmpty(node.EncounterTableName) ? "(Item only)" : node.EncounterTableName)}");
+                sb.AppendLine($"Act Rate:  {node.RateText}");
+                sb.AppendLine($"Field01:   {node.HashHex}");
+                sb.AppendLine($"Rewards:   {node.RewardSummary}");
+                sb.AppendLine();
+                sb.AppendLine("Encounters:");
+                sb.AppendLine("  " + node.EncounterSummary);
+                _rtbTreeDetail.Text = sb.ToString();
+            }
+            else
+            {
+                _picTreeSprite.Image = null;
+                _rtbTreeDetail.Text = "Select a tree, ore crystal, box, or snow pile row to view details.";
+            }
+        }
+
+        private async Task ScanLiveTreesAsync()
+        {
+            if (!_conn.IsConnected)
+            {
+                MessageBox.Show("Connect to the Switch first (or use 'Load Save (main)').", "Not Connected", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                return;
+            }
+
+            try
+            {
+                _btnTreeScanRam.Enabled = false;
+                if (!_conn.HasSyncedTrainer)
+                    await SyncTrainerAsync(silent: true);
+
+                bool lookahead = _chkTreeLookahead.Checked;
+                int maxAdv = (int)_numTreeMaxAdv.Value;
+                _lblTreeStatus.Text = "Locating landmark block (0x0A49F0EF) in RAM...";
+
+                var (addr, entries) = await LandmarkScanner.ScanLiveFromRamAsync(
+                    _conn, CurrentArea, lookahead, maxAdv,
+                    msg => SafeInvoke(() => _lblTreeStatus.Text = msg));
+
+                _treeLiveEntries = entries;
+                int shaking = entries.Count(e => e.IsArmed);
+                int shiny = entries.Count(e => e.IsShiny);
+                int shakingShiny = entries.Count(e => e.IsArmed && e.IsShiny);
+                int mapped = entries.Count(e => e.HasCoords);
+
+                _updatingTreeFilters = true;
+                _cmbTreeViewMode.SelectedIndex = 1;
+                _updatingTreeFilters = false;
+                RebuildTreeSpeciesFilter();
+                RefreshTreeGrid();
+
+                _lblTreeStatus.Text = $"RAM 0x{addr:X}: {entries.Count} nodes | {shaking} shaking | {shiny} shiny ({shakingShiny} shaking ★) | {mapped} mapped.";
+
+                var hit = entries.FirstOrDefault(e => e.IsArmed && e.IsShiny);
+                if (hit is not null && hit.HasCoords)
+                    ShowShinyBanner($"SHAKING TREE/ORE SHINY: {hit.SpeciesDisplay} ({hit.IVString} {hit.NatureName})", hit.Position);
+                else if (hit is not null)
+                    ShowShinyBanner($"SHAKING TREE/ORE SHINY (Unmapped {hit.Identifier}, Roll {hit.RollsText})", PLAOffsets.GetDefaultCampCoords(CurrentArea));
+            }
+            catch (Exception ex)
+            {
+                _lblTreeStatus.Text = "Tree scan failed";
+                ShowErr(ex);
+            }
+            finally
+            {
+                _btnTreeScanRam.Enabled = _conn.IsConnected;
+            }
+        }
+
+        private void LoadTreesFromSave()
+        {
+            using var ofd = new OpenFileDialog
+            {
+                Title = "Select PLA Save File (main)",
+                Filter = "All Files (*.*)|*.*",
+            };
+            if (ofd.ShowDialog() != DialogResult.OK)
+                return;
+
+            try
+            {
+                bool lookahead = _chkTreeLookahead.Checked;
+                int maxAdv = (int)_numTreeMaxAdv.Value;
+                _treeLiveEntries = LandmarkScanner.LoadFromSaveFile(ofd.FileName, CurrentArea, lookahead, maxAdv);
+
+                int shaking = _treeLiveEntries.Count(e => e.IsArmed);
+                int shiny = _treeLiveEntries.Count(e => e.IsShiny);
+                int shakingShiny = _treeLiveEntries.Count(e => e.IsArmed && e.IsShiny);
+                int mapped = _treeLiveEntries.Count(e => e.HasCoords);
+
+                _updatingTreeFilters = true;
+                _cmbTreeViewMode.SelectedIndex = 1;
+                _updatingTreeFilters = false;
+                RebuildTreeSpeciesFilter();
+                RefreshTreeGrid();
+
+                _lblTreeStatus.Text = $"Save loaded: {_treeLiveEntries.Count} nodes | {shaking} shaking | {shiny} shiny ({shakingShiny} shaking ★) | {mapped} mapped.";
+            }
+            catch (Exception ex)
+            {
+                _lblTreeStatus.Text = "Save load failed";
+                ShowErr(ex);
+            }
+        }
+
+        private void ImportLandMarksCsvDialog()
+        {
+            using var ofd = new OpenFileDialog
+            {
+                Title = "Select pkNX allLandMarks.csv",
+                Filter = "CSV / TSV Files (*.csv;*.tsv;*.txt)|*.csv;*.tsv;*.txt|All Files (*.*)|*.*",
+            };
+            if (ofd.ShowDialog() != DialogResult.OK)
+                return;
+
+            try
+            {
+                var (mapped, total) = LandmarkScanner.ImportAllLandMarksCsv(ofd.FileName);
+                _conn.ClearLandmarkCache();
+                RefreshTreeCatalog();
+                MessageBox.Show(
+                    $"Mapped {mapped} landmark hash(es) from {total} CSV row(s).\nSaved to Resources\\Landmarks\\landmark_hashes.json.",
+                    "allLandMarks.csv Imported",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Information);
+            }
+            catch (Exception ex)
+            {
+                ShowErr(ex);
+            }
+        }
+
+        private async Task TeleportSelectedTreeAsync()
+        {
+            if (!EnsureConnected()) return;
+            var item = _dgvTrees.CurrentRow?.DataBoundItem;
+            if (item is LandmarkLiveEntry live)
+            {
+                if (!live.HasCoords)
+                {
+                    MessageBox.Show(
+                        "This RAM landmark hash is not in the overworld catalog (likely a sub-area or non-encounter gimmick), so it has no overworld teleport coordinates.\n\nIf you are using a modded ROM, you can click 'Import allLandMarks.csv' to override the bundled hashes.",
+                        "Coordinates Not Mapped",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Information);
+                    return;
+                }
+                await TeleportSafeAsync(live.Position);
+            }
+            else if (item is LandmarkNode node)
+            {
+                await TeleportSafeAsync(node.Position);
+            }
+        }
+
+        private void PlotTreesOnMap()
+        {
+            _plotTreesOnMap = true;
+            RebuildMapMarkers();
+            _tabs.SelectedIndex = 1; // Tab 2: Live Shinies & Map
+        }
     }
 }

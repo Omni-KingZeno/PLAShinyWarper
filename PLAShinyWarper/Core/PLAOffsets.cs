@@ -74,6 +74,16 @@ public static class PLAOffsets
 
     public static readonly long[] DistortionManagerBaseJumps = [0x42CC4D8, 0xC0, 0x1C0];
 
+    // Shaking trees, ore crystals, boxes & snow piles (save block 0x0A49F0EF)
+    public const uint LandmarkBlockKey = 0x0A49F0EF;
+    public const int LandmarkPairCount = 500;
+    public const int LandmarkBlockBytes = LandmarkPairCount * 16; // 8000 bytes (500 x (u64 hash, u64 seed))
+    public const ulong LandmarkSentinelEmpty = 0xCBF29CE484222645UL;
+    public static readonly long[] SaveDataObjectJumps = [0x42BA6B0];
+    public const string SaveDataObjectExpr = "[main+42BA6B0]+0";
+    public const ulong LandmarkRamScanStart = 0x2300000;
+    public const ulong LandmarkRamScanEnd = 0x2680000;
+
     // Verified main-relative code patch offsets (PLA 1.1.1)
     public const ulong ActivateDistortionCodeOffset = 0x024A0428;
     public const uint ActivateDistortionOriginal = 0x7100052A;

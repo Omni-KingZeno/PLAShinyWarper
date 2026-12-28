@@ -12,6 +12,8 @@ public sealed class PLAConnection
     private readonly SemaphoreSlim _ioLock = new(1, 1);
 
     private ulong _cachedMainBase;
+    private ulong _cachedLandmarkBlockAddr;
+    public void ClearLandmarkCache() => _cachedLandmarkBlockAddr = 0;
     public bool IsConnected => _usb.Connected || _wifi.Connected;
     public bool IsUsb => _usb.Connected;
     public bool HasSyncedTrainer { get; private set; }
@@ -35,6 +37,7 @@ public sealed class PLAConnection
                 if (_wifi.Connected) _wifi.Disconnect();
                 _wifi.Connect(ip.Trim(), port);
                 _cachedMainBase = 0;
+                _cachedLandmarkBlockAddr = 0;
             }).ConfigureAwait(false);
         }
         finally
@@ -54,6 +57,7 @@ public sealed class PLAConnection
                 if (_usb.Connected) _usb.Disconnect();
                 _usb.Connect(port);
                 _cachedMainBase = 0;
+                _cachedLandmarkBlockAddr = 0;
             }).ConfigureAwait(false);
         }
         finally
@@ -72,6 +76,7 @@ public sealed class PLAConnection
                 try { if (_wifi.Connected) _wifi.Disconnect(); } catch { }
                 try { if (_usb.Connected) _usb.Disconnect(); } catch { }
                 _cachedMainBase = 0;
+                _cachedLandmarkBlockAddr = 0;
             }).ConfigureAwait(false);
         }
         finally
@@ -932,6 +937,73 @@ public sealed class PLAConnection
         }
 
         log?.Invoke("Warning: timed out waiting for overworld after restarting game.");
+    }
+
+    public async Task<(ulong BlockAddr, byte[] Data)> ReadLandmarkBlockRawAsync(
+        IReadOnlySet<ulong>? knownHashes = null,
+        Action<string>? progress = null,
+        CancellationToken ct = default)
+    {
+        await _ioLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            return await Task.Run(() =>
+            {
+                EnsureConnected();
+
+                if (_cachedLandmarkBlockAddr != 0)
+                {
+                    try
+                    {
+                        byte[] cached = ActiveRW.ReadBytes(_cachedLandmarkBlockAddr, PLAOffsets.LandmarkBlockBytes, RWMethod.Absolute);
+                        if (cached.Length >= PLAOffsets.LandmarkBlockBytes && LandmarkScanner.LooksLikeLandmarkBlock(cached, knownHashes))
+                            return (_cachedLandmarkBlockAddr, cached);
+                    }
+                    catch { }
+                    _cachedLandmarkBlockAddr = 0;
+                }
+
+                ulong saveObj = ResolvePointerUnlocked(PLAOffsets.SaveDataObjectJumps, PLAOffsets.SaveDataObjectExpr);
+                if (saveObj == 0)
+                    throw new InvalidOperationException("Save data object pointer ([main+42BA6B0]) resolved to 0. Load into the game world first.");
+
+                const int chunkSize = 0x40000; // 256 KB
+                const int overlap = 0x2000;    // 8 KB overlap so blocks spanning chunk edges aren't missed
+                ulong startAddr = saveObj + PLAOffsets.LandmarkRamScanStart;
+                ulong endAddr = saveObj + PLAOffsets.LandmarkRamScanEnd;
+                ulong totalRange = endAddr - startAddr;
+
+                for (ulong addr = startAddr; addr < endAddr; addr += (ulong)(chunkSize - overlap))
+                {
+                    ct.ThrowIfCancellationRequested();
+                    int readLen = (int)Math.Min((ulong)chunkSize, endAddr - addr);
+                    if (readLen < PLAOffsets.LandmarkBlockBytes)
+                        break;
+
+                    int pct = (int)((addr - startAddr) * 100 / Math.Max(1UL, totalRange));
+                    progress?.Invoke($"Scanning RAM for landmark block (0x0A49F0EF)... {pct}%");
+
+                    byte[] chunk = ActiveRW.ReadBytes(addr, readLen, RWMethod.Absolute);
+                    int foundOff = LandmarkScanner.FindLandmarkBlockOffsetInChunk(chunk, knownHashes);
+                    if (foundOff >= 0)
+                    {
+                        ulong blockAddr = addr + (ulong)foundOff;
+                        byte[] exact = ActiveRW.ReadBytes(blockAddr, PLAOffsets.LandmarkBlockBytes, RWMethod.Absolute);
+                        if (exact.Length >= PLAOffsets.LandmarkBlockBytes && LandmarkScanner.LooksLikeLandmarkBlock(exact, knownHashes))
+                        {
+                            _cachedLandmarkBlockAddr = blockAddr;
+                            return (blockAddr, exact);
+                        }
+                    }
+                }
+
+                throw new InvalidOperationException("Could not locate landmark block (0x0A49F0EF) in RAM. Make sure you are loaded into one of the 5 Hisui field areas (not Jubilife Village).");
+            }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            _ioLock.Release();
+        }
     }
 }
 
