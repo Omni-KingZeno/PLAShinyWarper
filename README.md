@@ -2,12 +2,12 @@
 
 A standalone 64-bit Windows (`.NET 10` WinForms) companion application for **Pokémon Legends: Arceus (v1.1.1)** on a modded Nintendo Switch running `sys-botbase` (Wi-Fi) or `usb-botbase` (USB).
 
-Combines live warping, time & weather editing, overworld shiny radar, an interactive 2D Hisui map, Mass Outbreak / Massive Mass Outbreak (MO/MMO) scanning & path permutation (`PermuteMMO`), an automated shiny hunting bot, a 25-preset multi-spawner permuter, a Space-Time Distortion scanner/trigger, an `EtumrepMMO` group seed reverser, and a live wild battle viewer into one offline-capable desktop app.
+Combines live warping (on foot and on all 5 Ride Pokémon), time & weather editing, overworld shiny radar, an interactive 2D Hisui map, Mass Outbreak / Massive Mass Outbreak (MO/MMO) scanning & path permutation (`PermuteMMO`), an automated shiny hunting bot, a 25-preset multi-spawner permuter, a Space-Time Distortion scanner/trigger, an `EtumrepMMO` group seed reverser, a live wild battle viewer, and shaking tree / ore crystal / box landmark scanning into one offline-capable desktop app.
 
 ---
 
 ## Support Server
-Please refer to the [Wiki](https://github.com/Omni-KingZeno/PLAShinyWarper/wiki) first for usage information and help first, since most questions are answered there. If you have looked and need additional help, you can join the dedicated Discord server below!
+Please refer to the [Wiki](https://github.com/Omni-KingZeno/PLAShinyWarper/wiki) first for usage information and help, since most questions are answered there. If you have looked and need additional help, you can join the dedicated Discord server below!
 
 [<img src="https://canary.discordapp.com/api/guilds/1581074858270523495/widget.png?style=banner2">](https://discord.gg/56cWRKEAX3)
 
@@ -15,13 +15,15 @@ Please refer to the [Wiki](https://github.com/Omni-KingZeno/PLAShinyWarper/wiki)
 
 ## Features
 
-- **Warper & Environment (Tab 1):** Saved positions (`positions.txt`), free warp D-pad, Time of Day read/write + period presets, Weather overrides, instant Space-Time Distortion trigger, and virtual controller detach.
-- **Live Shinies & Map (Tab 2):** Interactive zoom/pan 2D Hisui map (`0..1024 × 0..1024`), bulk RAM spawner radar (static alphas, legends/genies, outbreaks, regular spawns), shiny advance lookahead, auto-poll, and double-click/right-click teleporting.
-- **Outbreaks & MMO Permuter (Tab 3):** Scans all 5 Hisui areas for MO & MMO outbreaks, syncs live Pokédex & Shiny Charm rolls, evaluates direct Wave 1 + Bonus Wave spawns, and runs `PermuteMMO` pathfinding.
-- **Auto Shiny Hunter (Tab 4):** Automated hunting bot supporting `LiveRadarMonitor`, `OutbreakMmoReset`, `StaticAlphaReset`, `DistortionReset`, and `WarpLoop` modes with configurable filters and pause/HOME-on-match support.
-- **Multi-Spawners & Distortions (Tab 5):** All 25 multi-spawner presets (with live Group ID seed read or manual seed entry) plus Space-Time Distortion scanning, triggering, and teleporting.
-- **Seed Reverser & Battle Viewer (Tab 6):** `EtumrepMMO` Z3-backed group seed reversal from `.pa8` files, live battle wilds, or live box ranges, plus a live wild battle viewer and `.pa8` dumper.
-- **100% Offline Assets:** Bundled Hisui Pokédex sprites (`Non-Shiny` & `Shiny`), map icons, and reference spawner JSONs (runtime radar reads directly from Switch RAM).
+- **Connection & Safety Controls:** Unified **Wi-Fi (`sys-botbase`) / USB (`usb-botbase`)** dropdown selector (switching the input between IP and USB Port), live player coordinate readout, Pokédex & Shiny Charm roll sync status, configurable `TP Y+` offset, Invincible Trainer toggle, and automatic disabling of Switch-dependent buttons and teleport actions when disconnected.
+- **Warper & Environment (Tab 1):** Saved positions (`positions.txt`), free warp D-pad, Time of Day read/write + period presets, Weather overrides, instant Space-Time Distortion trigger, and virtual controller detach. Reading and writing player coordinates works seamlessly both **on foot** and while riding **any of the 5 Ride Pokémon** (Wyrdeer, Ursaluna, Basculegion, Sneasler, Braviary).
+- **Live Shinies & Map (Tab 2):** 1:1 square interactive 2D Hisui map (`0..1024 × 0..1024`) with cursor-anchored scroll-wheel zoom and drag-pan, bulk RAM spawner radar (regular spawns, static alphas, legends/genies, MO/MMO outbreaks, and distortions), shiny advance lookahead, auto-poll, and double-click/right-click teleporting.
+- **Outbreaks & MMO Permuter (Tab 3):** Scans all 5 Hisui areas for MO & MMO outbreaks, syncs live Pokédex & Shiny Charm rolls, evaluates direct Wave 1 + Bonus Wave spawns, runs `PermuteMMO` pathfinding with behavior-aware multi-battle filtering for docile/skittish species, and includes a built-in **MMO Trace Recorder** for step-by-step live diagnostics.
+- **Auto Shiny Hunter (Tab 4):** Automated hunting bot supporting `LiveRadarMonitor`, `OutbreakMmoReset`, `StaticAlphaReset` (configurable advance lookahead + Jubilife return/re-enter reset), `DistortionReset` (automated game-restart scanning), and `WarpLoop` modes with species/shiny/alpha/square filters plus auto-teleport, Invincible, and HOME-on-match options.
+- **Multi-Spawners & Distortions (Tab 5):** All 25 multi-spawner presets (with live Group ID seed reading, manual seed entry, and `A1`/`A2` despawn pathing) plus Space-Time Distortion scanning, triggering, and teleporting.
+- **Seed Reverser & Battle Viewer (Tab 6):** `EtumrepMMO` Z3-backed group seed reversal from `.pa8` files, live battle wilds, or live box ranges (supporting MO/MMO and Multi-Spawn modes), plus a live wild battle viewer and `.pa8` dumper.
+- **Trees & Landmarks (Tab 7):** Live RAM and offline `main` save scanning of save block `0x0A49F0EF` for shaking trees, ore crystals, and crates/boxes across all 5 Hisui areas — displaying `SHAKING` and `SPARKLING` (5% rare-item) states, shiny/species/type/unmapped filters, shiny advance lookahead (`Next ★`), map plotting, double-click teleporting, and bundled encounter catalogs.
+- **100% Offline Assets:** Bundled Hisui Pokédex sprites (`Non-Shiny` & `Shiny`), map icons, reference spawner JSONs, and landmark catalogs (`Resources/Landmarks/*.json`) — runtime radar reads directly from Switch RAM.
 
 ---
 
@@ -64,6 +66,8 @@ Output is generated at `PLAShinyWarper\bin\x64\Release\net10.0-windows\`.
 - **[PKHeX.Core](https://github.com/kwsch/PKHeX)** (kwsch) — `PA8`, `Xoroshiro128Plus`, species/nature tables, and Pokédex save parsing.
 - **[NotForkBot.NET](https://github.com/zyro670/NotForkBot.NET)** — Multi-spawner presets, distortion tables/coordinates, static alpha & legend tables, and PLA 1.1.1 patches.
 - **[PLA-Live-Map](https://github.com/Lincoln-LM/PLA-Live-Map)** — Spawner data JSONs, map icons, and live spawner/battle layout.
+- **[CaptureSight](https://github.com/zaksabeast/CaptureSight)** — PLA live wild battle pointer reference.
+- **[pkNX](https://github.com/kwsch/pkNX)** — Landmark encounter catalogs & reward table dumps.
 - **[sys-botbase](https://github.com/olliz0r/sys-botbase)** / **[usb-botbase](https://github.com/Koi-3088/USB-Botbase)** — Switch RAM read/write and virtual controller backend.
 
 ## License

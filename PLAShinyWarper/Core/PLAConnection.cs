@@ -117,6 +117,113 @@ public sealed class PLAConnection
         return _cachedMainBase;
     }
 
+    private readonly record struct ActiveRideTarget(int RideIndex, ulong TransformNode, ulong PhysicsComp);
+
+    private static bool IsFiniteNonZeroPos(Vector3 v) =>
+        float.IsFinite(v.x) && float.IsFinite(v.y) && float.IsFinite(v.z) &&
+        (v.x != 0f || v.y != 0f || v.z != 0f);
+
+    private static bool IsValidQuaternion(byte[] q)
+    {
+        if (q.Length < 16)
+            return false;
+        float qx = BitConverter.ToSingle(q, 0);
+        float qy = BitConverter.ToSingle(q, 4);
+        float qz = BitConverter.ToSingle(q, 8);
+        float qw = BitConverter.ToSingle(q, 12);
+        if (!float.IsFinite(qx) || !float.IsFinite(qy) || !float.IsFinite(qz) || !float.IsFinite(qw))
+            return false;
+        float normSq = (qx * qx) + (qy * qy) + (qz * qz) + (qw * qw);
+        return normSq > 1e-4f;
+    }
+
+    private ulong ResolveGflControlBlockUnlocked(ulong ctrlBlock)
+    {
+        if (ctrlBlock < 0x10000000UL)
+            return 0UL;
+        ulong raw = DerefUnlocked(ctrlBlock + PLAOffsets.GflControlBlockObjPtrOffset);
+        return raw >= 0x10000000UL + PLAOffsets.GflControlBlockObjBias
+            ? raw - PLAOffsets.GflControlBlockObjBias
+            : 0UL;
+    }
+
+    private ulong ResolveObjectHandleUnlocked(ulong handle)
+    {
+        if (handle == 0UL)
+            return 0UL;
+        ulong handleMgr = ResolvePointerUnlocked(PLAOffsets.ObjectHandleManagerJumps, PLAOffsets.ObjectHandleManagerExpr);
+        if (handleMgr < 0x10000000UL)
+            return 0UL;
+
+        ulong maxCount = DerefUnlocked(handleMgr + PLAOffsets.HandleMgrMaxCountOffset);
+        ulong idx = handle & 0xFFFFFFFFUL;
+        if (idx >= maxCount)
+            return 0UL;
+
+        ulong baseOffset = DerefUnlocked(handleMgr + PLAOffsets.HandleMgrBaseOffset);
+        ulong chunkArray = DerefUnlocked(handleMgr + PLAOffsets.HandleMgrChunkArrayOffset);
+        if (chunkArray < 0x10000000UL)
+            return 0UL;
+
+        ulong slot = baseOffset + idx;
+        ulong chunkPtr = DerefUnlocked(chunkArray + ((slot >> 7) * 8UL));
+        if (chunkPtr < 0x10000000UL)
+            return 0UL;
+
+        ulong ctrlBlock = chunkPtr + ((slot & 0x7FUL) * PLAOffsets.HandleChunkEntryStride);
+        ulong storedHandle = DerefUnlocked(ctrlBlock);
+        if (storedHandle != handle)
+            return 0UL;
+
+        return ResolveGflControlBlockUnlocked(ctrlBlock);
+    }
+
+    private ActiveRideTarget? TryResolveActiveRideUnlocked()
+    {
+        try
+        {
+            ulong rideMgr = ResolvePointerUnlocked(PLAOffsets.RideManagerJumps, PLAOffsets.RideManagerExpr);
+            if (rideMgr < 0x10000000UL)
+                return null;
+
+            byte[] hdr = ActiveRW.ReadBytes(rideMgr + PLAOffsets.RideIsRidingOffset, 8, RWMethod.Absolute);
+            if (hdr.Length < 8)
+                return null;
+
+            bool isRiding = hdr[0] != 0;
+            int rideIdx = BitConverter.ToInt32(hdr, 4);
+            if (!isRiding || rideIdx < 0 || rideIdx >= PLAOffsets.RideMountCount)
+                return null;
+
+            ulong rideObjCtrl = DerefUnlocked(rideMgr + PLAOffsets.RideArrayOffset + ((ulong)rideIdx * PLAOffsets.RideEntryStride));
+            ulong rideObj = ResolveGflControlBlockUnlocked(rideObjCtrl);
+            if (rideObj == 0UL)
+                return null;
+
+            ulong ctrlHandle = DerefUnlocked(rideObj + PLAOffsets.RideObjControllerHandleOffset);
+            ulong rideCtrl = ResolveObjectHandleUnlocked(ctrlHandle);
+
+            ulong xformNode = 0UL;
+            if (rideCtrl != 0UL)
+                xformNode = ResolveGflControlBlockUnlocked(DerefUnlocked(rideCtrl + PLAOffsets.ComponentTransformCtrlOffset));
+            if (xformNode == 0UL)
+                xformNode = ResolveGflControlBlockUnlocked(DerefUnlocked(rideObj + PLAOffsets.ComponentTransformCtrlOffset));
+
+            ulong physComp = rideCtrl != 0UL
+                ? ResolveGflControlBlockUnlocked(DerefUnlocked(rideCtrl + PLAOffsets.CharCtrlPhysicsCtrlOffset))
+                : 0UL;
+
+            if (xformNode == 0UL && physComp == 0UL)
+                return null;
+
+            return new ActiveRideTarget(rideIdx, xformNode, physComp);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     public async Task<Vector3> GetPlayerPosAsync()
     {
         await _ioLock.WaitAsync().ConfigureAwait(false);
@@ -125,6 +232,50 @@ public sealed class PLAConnection
             return await Task.Run(() =>
             {
                 EnsureConnected();
+                var ride = TryResolveActiveRideUnlocked();
+                if (ride is ActiveRideTarget r)
+                {
+                    if (r.TransformNode != 0UL)
+                    {
+                        try
+                        {
+                            byte[] rb = ActiveRW.ReadBytes(r.TransformNode + PLAOffsets.TransformPosOffset, 12, RWMethod.Absolute);
+                            if (rb.Length >= 12)
+                            {
+                                var pos = new Vector3(
+                                    BitConverter.ToSingle(rb, 0),
+                                    BitConverter.ToSingle(rb, 4),
+                                    BitConverter.ToSingle(rb, 8));
+                                if (IsFiniteNonZeroPos(pos))
+                                    return pos;
+                            }
+                        }
+                        catch { }
+                    }
+
+                    if (r.PhysicsComp != 0UL)
+                    {
+                        try
+                        {
+                            ulong proxy = DerefUnlocked(r.PhysicsComp + PLAOffsets.PhysProxyPtrOffset);
+                            if (proxy >= 0x10000000UL)
+                            {
+                                byte[] pb = ActiveRW.ReadBytes(proxy + PLAOffsets.PhysProxyPosOffset, 12, RWMethod.Absolute);
+                                if (pb.Length >= 12)
+                                {
+                                    var pos = new Vector3(
+                                        BitConverter.ToSingle(pb, 0),
+                                        BitConverter.ToSingle(pb, 4),
+                                        BitConverter.ToSingle(pb, 8));
+                                    if (IsFiniteNonZeroPos(pos))
+                                        return pos;
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
                 ulong addr = ResolvePointerUnlocked(PLAOffsets.PlayerCoordJumps, PLAOffsets.PlayerCoordExpr, PLAOffsets.PlayerCoordFinal);
                 if (addr == 0)
                     throw new InvalidOperationException("Player coordinate pointer resolved to 0. Load into the game world.");
@@ -151,14 +302,63 @@ public sealed class PLAConnection
             await Task.Run(() =>
             {
                 EnsureConnected();
-                ulong addr = ResolvePointerUnlocked(PLAOffsets.PlayerCoordJumps, PLAOffsets.PlayerCoordExpr, PLAOffsets.PlayerCoordFinal);
-                if (addr == 0)
-                    throw new InvalidOperationException("Player coordinate pointer resolved to 0. Load into the game world.");
                 byte[] buf = new byte[12];
                 Buffer.BlockCopy(BitConverter.GetBytes(x), 0, buf, 0, 4);
                 Buffer.BlockCopy(BitConverter.GetBytes(y), 0, buf, 4, 4);
                 Buffer.BlockCopy(BitConverter.GetBytes(z), 0, buf, 8, 4);
-                ActiveRW.WriteBytes(buf, addr, RWMethod.Absolute);
+
+                bool wroteRide = false;
+                var ride = TryResolveActiveRideUnlocked();
+                if (ride is ActiveRideTarget r)
+                {
+                    byte[] rot = new byte[16];
+                    bool haveValidRot = false;
+                    if (r.TransformNode != 0UL)
+                    {
+                        try
+                        {
+                            byte[] curRot = ActiveRW.ReadBytes(r.TransformNode + PLAOffsets.TransformRotOffset, 16, RWMethod.Absolute);
+                            if (IsValidQuaternion(curRot))
+                            {
+                                Buffer.BlockCopy(curRot, 0, rot, 0, 16);
+                                haveValidRot = true;
+                            }
+                        }
+                        catch { }
+                    }
+                    if (!haveValidRot)
+                        Buffer.BlockCopy(BitConverter.GetBytes(1f), 0, rot, 12, 4); // identity (0, 0, 0, 1)
+
+                    if (r.PhysicsComp != 0UL)
+                    {
+                        byte[] stateBytes = ActiveRW.ReadBytes(r.PhysicsComp + PLAOffsets.PhysStateOffset, 4, RWMethod.Absolute);
+                        int state = stateBytes.Length >= 4 ? BitConverter.ToInt32(stateBytes, 0) : 0;
+                        if (state == PLAOffsets.PhysStateActive)
+                        {
+                            byte[] warpPayload = new byte[32];
+                            Buffer.BlockCopy(buf, 0, warpPayload, 0, 12);
+                            // warpPayload[12..15] remains 0f
+                            Buffer.BlockCopy(rot, 0, warpPayload, 16, 16);
+                            ActiveRW.WriteBytes(warpPayload, r.PhysicsComp + PLAOffsets.PhysWarpPosOffset, RWMethod.Absolute);
+                            // Write warp pending flag AFTER +0x90..+0xAF so the physics tick never reads stale rotation or partial coords
+                            ActiveRW.WriteBytes([1], r.PhysicsComp + PLAOffsets.PhysWarpFlagOffset, RWMethod.Absolute);
+                            wroteRide = true;
+                        }
+                    }
+
+                    if (r.TransformNode != 0UL)
+                    {
+                        ActiveRW.WriteBytes(buf, r.TransformNode + PLAOffsets.TransformPosOffset, RWMethod.Absolute);
+                        ActiveRW.WriteBytes([1], r.TransformNode + PLAOffsets.TransformDirtyOffset, RWMethod.Absolute);
+                        wroteRide = true;
+                    }
+                }
+
+                ulong addr = ResolvePointerUnlocked(PLAOffsets.PlayerCoordJumps, PLAOffsets.PlayerCoordExpr, PLAOffsets.PlayerCoordFinal);
+                if (addr != 0)
+                    ActiveRW.WriteBytes(buf, addr, RWMethod.Absolute);
+                else if (!wroteRide)
+                    throw new InvalidOperationException("Player coordinate pointer resolved to 0. Load into the game world.");
             }).ConfigureAwait(false);
         }
         finally

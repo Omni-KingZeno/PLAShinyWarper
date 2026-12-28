@@ -38,6 +38,40 @@ public static class PLAOffsets
     public const string PlayerCoordExpr = "[[[[[[main+42D4720]+18]+48]+1F0]+18]+370]+90";
     public const long PlayerCoordFinal = 0x90;
 
+    // Active Ride Pokemon teleport/position pointers (PLA 1.1.1, verified from exefs/main)
+    public static readonly long[] RideManagerJumps = [0x42D4720, 0x18, 0xD8];
+    public const string RideManagerExpr = "[[[main+42D4720]+18]+D8]+0";
+    public const ulong RideIsRidingOffset = 0x80;
+    public const ulong RideIndexOffset = 0x84;
+    public const ulong RideArrayOffset = 0x88;
+    public const ulong RideEntryStride = 0x10;
+    public const int RideMountCount = 5; // Wyrdeer, Ursaluna, Basculegion, Sneasler, Braviary
+
+    public static readonly long[] ObjectHandleManagerJumps = [0x42A6E10];
+    public const string ObjectHandleManagerExpr = "[main+42A6E10]+0";
+    public const ulong HandleMgrChunkArrayOffset = 0x70;
+    public const ulong HandleMgrBaseOffset = 0xA8;
+    public const ulong HandleMgrMaxCountOffset = 0xB0;
+    public const ulong HandleChunkEntryStride = 0x20;
+
+    public const ulong GflControlBlockObjPtrOffset = 0x18;
+    public const ulong GflControlBlockObjBias = 0x50;
+    public const ulong ComponentTransformCtrlOffset = 0x1A8;
+    public const ulong RideObjControllerHandleOffset = 0x250; // +0x248 + 0x8
+    public const ulong CharCtrlPhysicsCtrlOffset = 0xAD0;
+
+    public const ulong TransformRotOffset = 0xC0;
+    public const ulong TransformPosOffset = 0xD0;
+    public const ulong TransformDirtyOffset = 0xE0;
+
+    public const ulong PhysStateOffset = 0x7C;
+    public const int PhysStateActive = 2;
+    public const ulong PhysWarpFlagOffset = 0x80;
+    public const ulong PhysWarpPosOffset = 0x90;
+    public const ulong PhysWarpRotOffset = 0xA0;
+    public const ulong PhysProxyPtrOffset = 0xD0;
+    public const ulong PhysProxyPosOffset = 0x90;
+
     public static readonly long[] WeatherJumps = [0x42D4720, 0x18, 0xA0];
     public const string WeatherExpr = "[[[main+42D4720]+18]+A0]+0";
 
