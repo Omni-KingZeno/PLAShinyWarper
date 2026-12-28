@@ -638,32 +638,37 @@ public sealed class PLAConnection
                 {
                     byte[] pc = ActiveRW.ReadBytes(partyAddr + 0x88, 1, RWMethod.Absolute);
                     if (pc.Length >= 1)
-                        partyCount = pc[0];
+                        partyCount = Math.Clamp((int)pc[0], 0, 6);
                 }
 
                 ulong wildBase = ResolvePointerUnlocked(PLAOffsets.WildBattleJumps, PLAOffsets.WildBattleExpr);
                 if (wildBase == 0)
                     return list;
 
-                byte[] totalBytes = ActiveRW.ReadBytes(wildBase + 0x1A0, 1, RWMethod.Absolute);
-                int total = totalBytes.Length >= 1 ? totalBytes[0] : 0;
-                int wildCount = Math.Clamp(total - partyCount, 0, 16);
+                byte[] totalBytes = ActiveRW.ReadBytes(wildBase + 0x1A0, 4, RWMethod.Absolute);
+                uint total = totalBytes.Length >= 4 ? BitConverter.ToUInt32(totalBytes, 0) : 0;
+                if (total == 0 || total > 30 || total <= (uint)partyCount)
+                    return list;
+
+                int wildCount = (int)(total - (uint)partyCount);
 
                 for (int i = 0; i < wildCount; i++)
                 {
                     ulong ptr = DerefUnlocked(wildBase + (ulong)(0xB0 + 8 * (i + partyCount)));
-                    if (ptr == 0) continue;
+                    if (ptr < 0x10000000UL) continue;
                     ptr = DerefUnlocked(ptr + 0x70);
-                    if (ptr == 0) continue;
+                    if (ptr < 0x10000000UL) continue;
                     ptr = DerefUnlocked(ptr + 0x60);
-                    if (ptr == 0) continue;
+                    if (ptr < 0x10000000UL) continue;
                     ptr = DerefUnlocked(ptr + 0x98);
-                    if (ptr == 0) continue;
+                    if (ptr < 0x10000000UL) continue;
+                    ptr = DerefUnlocked(ptr + 0x10);
+                    if (ptr < 0x10000000UL) continue;
 
-                    byte[] raw = ActiveRW.ReadBytes(ptr + 0x10, PLAOffsets.Pa8Size, RWMethod.Absolute);
+                    byte[] raw = ActiveRW.ReadBytes(ptr, PLAOffsets.Pa8Size, RWMethod.Absolute);
                     if (raw.Length < PLAOffsets.Pa8Size) continue;
                     var pk = new PA8(raw);
-                    if (pk.Species == 0 || !pk.Valid) continue;
+                    if (pk.Species == 0 || pk.Species > 905 || !pk.Valid) continue;
                     list.Add(new BattleWildEntry { SlotIndex = i + 1, Entity = pk });
                 }
 
