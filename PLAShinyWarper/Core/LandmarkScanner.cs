@@ -71,9 +71,9 @@ public sealed class LandmarkLiveEntry
     public LandmarkNode? CatalogNode { get; init; }
 
     public string ShinyTag => !IsShiny ? "" : IsSquareShiny ? "■" : "★";
-    public string StateText => !CanEncounter ? "Item Only" : IsSparkling ? "SPARKLING" : IsArmed ? "SHAKING" : "Idle";
+    public string StateText => !CanEncounter ? (HasCoords ? "Item Only" : "Unmapped") : IsSparkling ? "SPARKLING" : IsArmed ? "SHAKING" : "Idle";
     public string SpeciesDisplay => !CanEncounter
-        ? "(Item Only)"
+        ? (HasCoords ? "(Item Only)" : "(Non-Catalog / Snow Pile)")
         : IsSparkling
             ? "(Sparkling - Rare Item)"
             : Species != 0
@@ -835,15 +835,50 @@ public static class LandmarkScanner
                 continue;
 
             nodeByHash.TryGetValue(hash, out var node);
-            bool canEncounter = node is null || node.HasEncounter;
-            if (!canEncounter)
+            if (node is null)
             {
                 results.Add(new LandmarkLiveEntry
                 {
                     SlotIndex = k,
                     LandmarkHash = hash,
                     Seed = seed,
-                    Identifier = node!.Identifier,
+                    Identifier = $"Slot #{k}",
+                    Kind = "Unmapped",
+                    TableName = "",
+                    Position = new Vector3(0, 0, 0),
+                    HasCoords = false,
+                    ActivationRate = 0,
+                    ActivationRoll = 0,
+                    RareRate = 0,
+                    RareRoll = -1,
+                    IsSparkling = false,
+                    CanEncounter = false,
+                    IsArmed = false,
+                    Species = 0,
+                    SpeciesName = "",
+                    IsAlpha = false,
+                    IsShiny = false,
+                    IsSquareShiny = false,
+                    RollCountUsed = 0,
+                    RollCountAllowed = 0,
+                    NatureName = "-",
+                    Gender = 255,
+                    NextShinyAdvance = -1,
+                    NextShinySummary = "",
+                    Extra = "Non-catalog / item-only gimmick (e.g. snow pile or sub-area node — no overworld Pokémon encounter)",
+                    CatalogNode = null,
+                });
+                continue;
+            }
+
+            if (!node.HasEncounter)
+            {
+                results.Add(new LandmarkLiveEntry
+                {
+                    SlotIndex = k,
+                    LandmarkHash = hash,
+                    Seed = seed,
+                    Identifier = node.Identifier,
                     Kind = node.Kind,
                     TableName = "",
                     Position = node.Position,
@@ -869,8 +904,8 @@ public static class LandmarkScanner
                 continue;
             }
 
-            int actRate = node?.ActivationRate ?? 10;
-            int rareRate = node?.RareRate ?? 0;
+            int actRate = node.ActivationRate;
+            int rareRate = node.RareRate;
 
             var rng = new Xoroshiro128Plus(seed);
             int rareRoll = -1;
@@ -894,11 +929,11 @@ public static class LandmarkScanner
                         SlotIndex = k,
                         LandmarkHash = hash,
                         Seed = seed,
-                        Identifier = node?.Identifier ?? $"Slot #{k}",
-                        Kind = node?.Kind ?? "Tree/Ore",
-                        TableName = node?.EncounterTableName ?? "",
-                        Position = node?.Position ?? new Vector3(0, 0, 0),
-                        HasCoords = node is not null,
+                        Identifier = node.Identifier,
+                        Kind = node.Kind,
+                        TableName = node.EncounterTableName,
+                        Position = node.Position,
+                        HasCoords = true,
                         ActivationRate = actRate,
                         ActivationRoll = -1,
                         RareRate = rareRate,
@@ -917,7 +952,7 @@ public static class LandmarkScanner
                         Gender = 255,
                         NextShinyAdvance = spkNextShinyAdv,
                         NextShinySummary = spkNextShinySummary,
-                        Extra = node is not null ? $"{node.EncounterTableName} | {node.RewardSummary}" : "Sparkling rare-item node",
+                        Extra = $"{node.EncounterTableName} | {node.RewardSummary}",
                         CatalogNode = node,
                     });
                     continue;
@@ -934,16 +969,12 @@ public static class LandmarkScanner
             bool isAlpha = false;
             int guaranteedIVs = 0;
             int rolls;
-            bool unmapped = node is null;
 
-            if (node is not null && node.HasEncounter)
+            var slotTable = FindEncounterSlots(node.RawSlots, timeKey, weatherKey);
+            if (slotTable is not null)
             {
-                var slotTable = FindEncounterSlots(node.RawSlots, timeKey, weatherKey);
-                if (slotTable is not null)
-                {
-                    (species, isAlpha, spName) = ResolveSlotEntry(slotTable, slotRaw);
-                    guaranteedIVs = isAlpha ? 3 : 0;
-                }
+                (species, isAlpha, spName) = ResolveSlotEntry(slotTable, slotRaw);
+                guaranteedIVs = isAlpha ? 3 : 0;
             }
 
             if (species != 0)
@@ -963,29 +994,18 @@ public static class LandmarkScanner
                 nextShinySummary = summary;
             }
 
-            int baseRolls = SaveFileParameter.HasCharm ? 4 : 1;
-            string extra;
-            if (unmapped)
-            {
-                extra = roll.IsShiny && roll.RollCountUsed > baseRolls
-                    ? $"Non-catalog gimmick (sub-area/item node) — shiny needs Roll {roll.RollCountUsed}/{rolls}"
-                    : "Non-catalog gimmick (sub-area or item-only node)";
-            }
-            else
-            {
-                extra = $"{node!.EncounterTableName} | {node.RewardSummary}";
-            }
+            string extra = $"{node.EncounterTableName} | {node.RewardSummary}";
 
             results.Add(new LandmarkLiveEntry
             {
                 SlotIndex = k,
                 LandmarkHash = hash,
                 Seed = seed,
-                Identifier = node?.Identifier ?? $"Slot #{k}",
-                Kind = node?.Kind ?? "Tree/Ore",
-                TableName = node?.EncounterTableName ?? "",
-                Position = node?.Position ?? new Vector3(0, 0, 0),
-                HasCoords = node is not null,
+                Identifier = node.Identifier,
+                Kind = node.Kind,
+                TableName = node.EncounterTableName,
+                Position = node.Position,
+                HasCoords = true,
                 ActivationRate = actRate,
                 ActivationRoll = (int)actRoll,
                 RareRate = rareRate,

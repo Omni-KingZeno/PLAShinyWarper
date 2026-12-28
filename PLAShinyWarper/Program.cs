@@ -14,6 +14,15 @@ namespace PLAShinyWarper
         {
             CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
             ApplicationConfiguration.Initialize();
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (_, e) =>
+            {
+                MessageBox.Show(
+                    $"An unexpected UI error occurred:\n\n{e.Exception.Message}\n\n{e.Exception.StackTrace}",
+                    "PLAShinyWarper Error",
+                    MessageBoxButtons.OK,
+                    MessageBoxIcon.Error);
+            };
             Application.Run(new PLAWarpWindow());
         }
     }

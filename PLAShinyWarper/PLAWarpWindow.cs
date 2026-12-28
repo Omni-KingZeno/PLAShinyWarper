@@ -1206,15 +1206,8 @@ namespace PLAShinyWarper
             _dgvBattle.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Species", DataPropertyName = "SpeciesName", Width = 120 });
             _dgvBattle.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "IVs", DataPropertyName = "IVString", Width = 128 });
             _dgvBattle.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Nature", DataPropertyName = "NatureName", Width = 78 });
-            _dgvBattle.SelectionChanged += (_, _) =>
-            {
-                if (_dgvBattle.CurrentRow?.DataBoundItem is BattleWildEntry bw)
-                {
-                    var pk = bw.Entity;
-                    _picBattleSprite.Image = SpriteHelper.GetSprite(pk.Species, pk.Form, pk.IsShiny, pk.IsAlpha, 72);
-                    _lblBattleDetail.Text = $"{bw.ShinyTag} {(pk.IsAlpha ? "α-" : "")}{bw.SpeciesName} Lv.{pk.CurrentLevel}\nEC: {pk.EncryptionConstant:X8}   PID: {pk.PID:X8}   XOR: {pk.ShinyXor}\nIVs: {bw.IVString}   Nature: {bw.NatureName}   Height/Weight: {pk.HeightScalar}/{pk.WeightScalar}";
-                }
-            };
+            _dgvBattle.SelectionChanged += (_, _) => ShowSelectedBattleWild();
+            _dgvBattle.CurrentCellChanged += (_, _) => ShowSelectedBattleWild();
             bLayout.Controls.Add(_dgvBattle, 0, 2);
 
             grpBattle.Controls.Add(bLayout);
@@ -2035,6 +2028,34 @@ namespace PLAShinyWarper
             }
         }
 
+        private BattleWildEntry? GetSelectedBattleWild()
+        {
+            if (_dgvBattle is null)
+                return null;
+            if (_dgvBattle.CurrentRow?.Selected == true)
+                return _dgvBattle.CurrentRow.DataBoundItem as BattleWildEntry;
+            if (_dgvBattle.SelectedRows.Count > 0)
+                return _dgvBattle.SelectedRows[0].DataBoundItem as BattleWildEntry;
+            return _dgvBattle.CurrentRow?.DataBoundItem as BattleWildEntry;
+        }
+
+        private void ShowSelectedBattleWild()
+        {
+            if (_picBattleSprite is null || _lblBattleDetail is null)
+                return;
+            if (GetSelectedBattleWild() is BattleWildEntry bw)
+            {
+                var pk = bw.Entity;
+                _picBattleSprite.Image = SpriteHelper.GetSprite(pk.Species, pk.Form, pk.IsShiny, pk.IsAlpha, 72);
+                _lblBattleDetail.Text = $"{bw.ShinyTag} {(pk.IsAlpha ? "α-" : "")}{bw.SpeciesName} Lv.{pk.CurrentLevel}\nEC: {pk.EncryptionConstant:X8}   PID: {pk.PID:X8}   XOR: {pk.ShinyXor}\nIVs: {bw.IVString}   Nature: {bw.NatureName}   Height/Weight: {pk.HeightScalar}/{pk.WeightScalar}";
+            }
+            else if (_battleWilds.Count == 0)
+            {
+                _picBattleSprite.Image = null;
+                _lblBattleDetail.Text = "No active wild battle Pokémon found.\nStart a wild battle and click 'Read Battle Wilds'.";
+            }
+        }
+
         private async Task ReadBattleWildsAsync()
         {
             if (!EnsureConnected()) return;
@@ -2042,13 +2063,19 @@ namespace PLAShinyWarper
             {
                 _battleWilds = await _conn.ReadBattleWildsAsync();
                 _dgvBattle.DataSource = new BindingList<BattleWildEntry>(_battleWilds);
+                if (_dgvBattle.Rows.Count > 0)
+                {
+                    _dgvBattle.ClearSelection();
+                    _dgvBattle.Rows[0].Selected = true;
+                }
+                ShowSelectedBattleWild();
             }
             catch (Exception ex) { ShowErr(ex); }
         }
 
         private void DumpSelectedBattleWild()
         {
-            if (_dgvBattle.CurrentRow?.DataBoundItem is not BattleWildEntry bw) return;
+            if (GetSelectedBattleWild() is not BattleWildEntry bw) return;
             using var sfd = new SaveFileDialog
             {
                 Filter = "PLA Entity (*.pa8)|*.pa8",
@@ -2131,20 +2158,25 @@ namespace PLAShinyWarper
             return b;
         }
 
-        private static DataGridView MakeGrid() => new()
+        private static DataGridView MakeGrid()
         {
-            Dock = DockStyle.Fill,
-            ReadOnly = true,
-            AutoGenerateColumns = false,
-            AllowUserToAddRows = false,
-            AllowUserToDeleteRows = false,
-            AllowUserToResizeRows = false,
-            MultiSelect = false,
-            SelectionMode = DataGridViewSelectionMode.FullRowSelect,
-            RowHeadersVisible = false,
-            ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize,
-            BackgroundColor = Color.White,
-        };
+            var g = new DataGridView
+            {
+                Dock = DockStyle.Fill,
+                ReadOnly = true,
+                AutoGenerateColumns = false,
+                AllowUserToAddRows = false,
+                AllowUserToDeleteRows = false,
+                AllowUserToResizeRows = false,
+                MultiSelect = false,
+                SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+                RowHeadersVisible = false,
+                ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize,
+                BackgroundColor = Color.White,
+            };
+            g.DataError += (_, e) => { e.ThrowException = false; };
+            return g;
+        }
 
         private FlowLayoutPanel MakeLabeledRow(string label, Control ctrl)
         {
@@ -2204,7 +2236,7 @@ namespace PLAShinyWarper
 
             filters.Controls.Add(new Label { Text = "Type:", AutoSize = true, Margin = new Padding(2, 7, 2, 0) });
             _cmbTreeKindFilter = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = S(96), Margin = new Padding(0, 4, 8, 0) };
-            _cmbTreeKindFilter.Items.AddRange(["All", "Tree", "Crystal", "Box", "Snow", "ItemOnly"]);
+            _cmbTreeKindFilter.Items.AddRange(["All", "Tree", "Crystal", "Box", "Snow", "ItemOnly", "Unmapped"]);
             _cmbTreeKindFilter.SelectedIndex = 0;
             _cmbTreeKindFilter.SelectedIndexChanged += (_, _) => { if (!_updatingTreeFilters) RefreshTreeGrid(); };
             filters.Controls.Add(_cmbTreeKindFilter);
@@ -2237,14 +2269,19 @@ namespace PLAShinyWarper
             _dgvTrees = MakeGrid();
             _dgvTrees.SelectionChanged += (_, _) => ShowSelectedTreeDetail();
             _dgvTrees.CurrentCellChanged += (_, _) => ShowSelectedTreeDetail();
-            _dgvTrees.CellDoubleClick += async (_, _) => await TeleportSelectedTreeAsync();
+            _dgvTrees.CellDoubleClick += async (_, e) =>
+            {
+                if (e.RowIndex < 0) return;
+                try { await TeleportSelectedTreeAsync(); }
+                catch (Exception ex) { ShowErr(ex); }
+            };
             _dgvTrees.CellFormatting += (_, e) =>
             {
-                if (e.RowIndex < 0 || e.RowIndex >= _dgvTrees.Rows.Count)
+                if (e.CellStyle is null || e.RowIndex < 0 || e.RowIndex >= _dgvTrees.Rows.Count)
                     return;
                 if (_dgvTrees.Rows[e.RowIndex].DataBoundItem is LandmarkLiveEntry live)
                 {
-                    var style = _dgvTrees.Rows[e.RowIndex].DefaultCellStyle;
+                    var style = e.CellStyle;
                     if (live.CanEncounter && live.IsArmed && live.IsShiny)
                     {
                         _dgvTreesBoldFont ??= new Font(_dgvTrees.Font, FontStyle.Bold);
@@ -2454,84 +2491,91 @@ namespace PLAShinyWarper
         private void ShowSelectedTreeDetail()
         {
             if (_rtbTreeDetail is null || _picTreeSprite is null) return;
-            var item = GetSelectedTreeItem();
-            if (item is LandmarkLiveEntry live)
+            try
             {
-                _picTreeSprite.Image = live.Species != 0
-                    ? SpriteHelper.GetSprite(live.Species, 0, live.IsShiny, live.IsAlpha, 96)
-                    : null;
+                var item = GetSelectedTreeItem();
+                if (item is LandmarkLiveEntry live)
+                {
+                    _picTreeSprite.Image = live.Species != 0
+                        ? SpriteHelper.GetSprite(live.Species, 0, live.IsShiny, live.IsAlpha, 96)
+                        : null;
 
-                var sb = new StringBuilder();
-                sb.AppendLine($"=== {(live.IsShiny ? live.ShinyTag + " " : "")}{live.SpeciesDisplay} ===");
-                if (!live.CanEncounter)
-                {
-                    sb.AppendLine("State:     Item Only (cannot shake / no Pokémon encounter)");
-                    sb.AppendLine($"Type:      {live.Kind}");
-                    sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
-                    sb.AppendLine($"Coords:    {live.CoordsText}");
-                    sb.AppendLine($"Hash:      {live.HashHex}");
-                    sb.AppendLine($"Seed:      {live.SeedHex}");
+                    var sb = new StringBuilder();
+                    sb.AppendLine($"=== {(live.IsShiny ? live.ShinyTag + " " : "")}{live.SpeciesDisplay} ===");
+                    if (!live.CanEncounter)
+                    {
+                        sb.AppendLine($"State:     {(live.HasCoords ? "Item Only (cannot shake / no Pokémon encounter)" : "Unmapped / Non-Catalog (e.g. snow pile or sub-area gimmick)")}");
+                        sb.AppendLine($"Type:      {live.Kind}");
+                        sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                        sb.AppendLine($"Coords:    {live.CoordsText}");
+                        sb.AppendLine($"Hash:      {live.HashHex}");
+                        sb.AppendLine($"Seed:      {live.SeedHex}");
+                    }
+                    else if (live.IsSparkling)
+                    {
+                        sb.AppendLine($"State:     SPARKLING (rare roll {live.RareRoll} < {live.RareRate}% — rare item drop, cannot shake)");
+                        sb.AppendLine($"Type:      {live.Kind}");
+                        sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                        sb.AppendLine($"Coords:    {live.CoordsText}");
+                        sb.AppendLine($"Hash:      {live.HashHex}");
+                        sb.AppendLine($"Seed:      {live.SeedHex}");
+                        if (live.NextShinyAdvance >= 0)
+                            sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                    }
+                    else
+                    {
+                        string rareNote = live.RareRate > 0 ? $"rare roll {live.RareRoll} >= {live.RareRate}%, " : "";
+                        sb.AppendLine($"State:     {live.StateText} ({rareNote}act roll {live.ActivationRoll} {(live.IsArmed ? "<" : ">=")} {live.ActivationRate}%)");
+                        sb.AppendLine($"Type:      {live.Kind}");
+                        sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                        sb.AppendLine($"Coords:    {live.CoordsText}");
+                        sb.AppendLine($"Hash:      {live.HashHex}");
+                        sb.AppendLine($"Seed:      {live.SeedHex}");
+                        sb.AppendLine($"EC:        0x{live.EC:X8} | PID: 0x{live.PID:X8} (Xor {live.ShinyXor})");
+                        sb.AppendLine($"Rolls:     {live.RollsText}");
+                        sb.AppendLine($"IVs:       {live.IVString}");
+                        sb.AppendLine($"Nature:    {live.NatureName} | Gender: {live.GenderText} | Ability: {live.Ability}");
+                        if (live.NextShinyAdvance >= 0)
+                            sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                    }
+                    sb.AppendLine();
+                    sb.AppendLine(live.Extra);
+                    if (live.CatalogNode is { } node && node.HasEncounter)
+                    {
+                        sb.AppendLine();
+                        sb.AppendLine($"Encounter Table ({node.EncounterTableName}):");
+                        sb.AppendLine("  " + node.EncounterSummary);
+                    }
+                    _rtbTreeDetail.Text = sb.ToString();
                 }
-                else if (live.IsSparkling)
+                else if (item is LandmarkNode node)
                 {
-                    sb.AppendLine($"State:     SPARKLING (rare roll {live.RareRoll} < {live.RareRate}% — rare item drop, cannot shake)");
-                    sb.AppendLine($"Type:      {live.Kind}");
-                    sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
-                    sb.AppendLine($"Coords:    {live.CoordsText}");
-                    sb.AppendLine($"Hash:      {live.HashHex}");
-                    sb.AppendLine($"Seed:      {live.SeedHex}");
-                    if (live.NextShinyAdvance >= 0)
-                        sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                    ushort sp = node.PossibleSpecies.FirstOrDefault();
+                    _picTreeSprite.Image = sp != 0 ? SpriteHelper.GetSprite(sp, 0, false, false, 96) : null;
+
+                    var sb = new StringBuilder();
+                    sb.AppendLine($"=== {node.Kind} #{node.Identifier} ({node.AreaName}) ===");
+                    sb.AppendLine($"Coords:    {node.CoordsText}");
+                    sb.AppendLine($"Table:     {(string.IsNullOrEmpty(node.EncounterTableName) ? "(Item only)" : node.EncounterTableName)}");
+                    sb.AppendLine($"Act Rate:  {node.RateText}");
+                    if (node.RareRate > 0)
+                        sb.AppendLine($"Rare Rate: {node.RareRate}% (Sparkling)");
+                    sb.AppendLine($"Field01:   {node.HashHex}");
+                    sb.AppendLine($"Rewards:   {node.RewardSummary}");
+                    sb.AppendLine();
+                    sb.AppendLine("Encounters:");
+                    sb.AppendLine("  " + node.EncounterSummary);
+                    _rtbTreeDetail.Text = sb.ToString();
                 }
                 else
                 {
-                    string rareNote = live.RareRate > 0 ? $"rare roll {live.RareRoll} >= {live.RareRate}%, " : "";
-                    sb.AppendLine($"State:     {live.StateText} ({rareNote}act roll {live.ActivationRoll} {(live.IsArmed ? "<" : ">=")} {live.ActivationRate}%)");
-                    sb.AppendLine($"Type:      {live.Kind}");
-                    sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
-                    sb.AppendLine($"Coords:    {live.CoordsText}");
-                    sb.AppendLine($"Hash:      {live.HashHex}");
-                    sb.AppendLine($"Seed:      {live.SeedHex}");
-                    sb.AppendLine($"EC:        0x{live.EC:X8} | PID: 0x{live.PID:X8} (Xor {live.ShinyXor})");
-                    sb.AppendLine($"Rolls:     {live.RollsText}");
-                    sb.AppendLine($"IVs:       {live.IVString}");
-                    sb.AppendLine($"Nature:    {live.NatureName} | Gender: {live.GenderText} | Ability: {live.Ability}");
-                    if (live.NextShinyAdvance >= 0)
-                        sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                    _picTreeSprite.Image = null;
+                    _rtbTreeDetail.Text = "Select a tree, ore crystal, box, or snow pile row to view details.";
                 }
-                sb.AppendLine();
-                sb.AppendLine(live.Extra);
-                if (live.CatalogNode is { } node && node.HasEncounter)
-                {
-                    sb.AppendLine();
-                    sb.AppendLine($"Encounter Table ({node.EncounterTableName}):");
-                    sb.AppendLine("  " + node.EncounterSummary);
-                }
-                _rtbTreeDetail.Text = sb.ToString();
             }
-            else if (item is LandmarkNode node)
+            catch (Exception ex)
             {
-                ushort sp = node.PossibleSpecies.FirstOrDefault();
-                _picTreeSprite.Image = sp != 0 ? SpriteHelper.GetSprite(sp, 0, false, false, 96) : null;
-
-                var sb = new StringBuilder();
-                sb.AppendLine($"=== {node.Kind} #{node.Identifier} ({node.AreaName}) ===");
-                sb.AppendLine($"Coords:    {node.CoordsText}");
-                sb.AppendLine($"Table:     {(string.IsNullOrEmpty(node.EncounterTableName) ? "(Item only)" : node.EncounterTableName)}");
-                sb.AppendLine($"Act Rate:  {node.RateText}");
-                if (node.RareRate > 0)
-                    sb.AppendLine($"Rare Rate: {node.RareRate}% (Sparkling)");
-                sb.AppendLine($"Field01:   {node.HashHex}");
-                sb.AppendLine($"Rewards:   {node.RewardSummary}");
-                sb.AppendLine();
-                sb.AppendLine("Encounters:");
-                sb.AppendLine("  " + node.EncounterSummary);
-                _rtbTreeDetail.Text = sb.ToString();
-            }
-            else
-            {
-                _picTreeSprite.Image = null;
-                _rtbTreeDetail.Text = "Select a tree, ore crystal, box, or snow pile row to view details.";
+                _rtbTreeDetail.Text = $"Unable to display landmark details:\n{ExceptionUtil.FormatShort(ex)}";
             }
         }
 
