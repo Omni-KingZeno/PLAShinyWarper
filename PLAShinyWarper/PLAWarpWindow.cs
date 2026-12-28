@@ -150,6 +150,7 @@ namespace PLAShinyWarper
         private PictureBox _picTreeSprite = null!;
         private RichTextBox _rtbTreeDetail = null!;
         private bool _updatingTreeFilters;
+        private Font? _dgvTreesBoldFont;
         private readonly List<Control> _liveControls = [];
 
         private T RequireConnection<T>(T ctrl) where T : Control
@@ -188,6 +189,8 @@ namespace PLAShinyWarper
                 {
                     try { _mmoTracer.StopAndSaveAsync().GetAwaiter().GetResult(); } catch { }
                 }
+                _dgvTreesBoldFont?.Dispose();
+                _dgvTreesBoldFont = null;
             };
 
             _livePollTimer.Tick += async (_, _) => await AutoPollTickAsync();
@@ -2233,6 +2236,7 @@ namespace PLAShinyWarper
 
             _dgvTrees = MakeGrid();
             _dgvTrees.SelectionChanged += (_, _) => ShowSelectedTreeDetail();
+            _dgvTrees.CurrentCellChanged += (_, _) => ShowSelectedTreeDetail();
             _dgvTrees.CellDoubleClick += async (_, _) => await TeleportSelectedTreeAsync();
             _dgvTrees.CellFormatting += (_, e) =>
             {
@@ -2240,12 +2244,40 @@ namespace PLAShinyWarper
                     return;
                 if (_dgvTrees.Rows[e.RowIndex].DataBoundItem is LandmarkLiveEntry live)
                 {
-                    if (live.IsArmed && live.IsShiny)
-                        _dgvTrees.Rows[e.RowIndex].DefaultCellStyle.BackColor = Color.FromArgb(254, 215, 170);
-                    else if (live.IsShiny)
-                        _dgvTrees.Rows[e.RowIndex].DefaultCellStyle.BackColor = Color.FromArgb(254, 249, 195);
-                    else if (live.IsArmed)
-                        _dgvTrees.Rows[e.RowIndex].DefaultCellStyle.BackColor = Color.FromArgb(220, 252, 231);
+                    var style = _dgvTrees.Rows[e.RowIndex].DefaultCellStyle;
+                    if (live.CanEncounter && live.IsArmed && live.IsShiny)
+                    {
+                        _dgvTreesBoldFont ??= new Font(_dgvTrees.Font, FontStyle.Bold);
+                        style.BackColor = Color.FromArgb(254, 215, 170);
+                        style.ForeColor = Color.Black;
+                        style.Font = _dgvTreesBoldFont;
+                    }
+                    else if (live.CanEncounter && live.IsShiny)
+                    {
+                        _dgvTreesBoldFont ??= new Font(_dgvTrees.Font, FontStyle.Bold);
+                        style.BackColor = Color.FromArgb(254, 249, 195);
+                        style.ForeColor = Color.Black;
+                        style.Font = _dgvTreesBoldFont;
+                    }
+                    else if (live.CanEncounter && live.IsArmed)
+                    {
+                        _dgvTreesBoldFont ??= new Font(_dgvTrees.Font, FontStyle.Bold);
+                        style.BackColor = Color.FromArgb(220, 252, 231);
+                        style.ForeColor = Color.Black;
+                        style.Font = _dgvTreesBoldFont;
+                    }
+                    else if (live.CanEncounter && live.IsSparkling)
+                    {
+                        style.BackColor = Color.FromArgb(224, 242, 254);
+                        style.ForeColor = Color.FromArgb(3, 105, 161);
+                        style.Font = _dgvTrees.Font;
+                    }
+                    else
+                    {
+                        style.BackColor = Color.White;
+                        style.ForeColor = Color.FromArgb(100, 116, 139);
+                        style.Font = _dgvTrees.Font;
+                    }
                 }
             };
             split.Panel1.Controls.Add(_dgvTrees);
@@ -2354,6 +2386,8 @@ namespace PLAShinyWarper
             IEnumerable<LandmarkLiveEntry> q = _treeLiveEntries;
             if (kindFilter != "All")
                 q = q.Where(e => string.Equals(e.Kind, kindFilter, StringComparison.OrdinalIgnoreCase));
+            else
+                q = q.Where(e => e.CanEncounter);
             if (spFilter != "All")
                 q = q.Where(e => string.Equals(e.SpeciesName, spFilter, StringComparison.OrdinalIgnoreCase));
             if (_chkTreeShakingOnly.Checked)
@@ -2398,13 +2432,29 @@ namespace PLAShinyWarper
                 _dgvTrees.DataSource = new BindingList<LandmarkNode>(GetFilteredTreeCatalogEntries());
             }
 
+            if (_dgvTrees.Rows.Count > 0)
+            {
+                _dgvTrees.ClearSelection();
+                _dgvTrees.Rows[0].Selected = true;
+            }
             ShowSelectedTreeDetail();
+        }
+
+        private object? GetSelectedTreeItem()
+        {
+            if (_dgvTrees is null)
+                return null;
+            if (_dgvTrees.CurrentRow?.Selected == true)
+                return _dgvTrees.CurrentRow.DataBoundItem;
+            if (_dgvTrees.SelectedRows.Count > 0)
+                return _dgvTrees.SelectedRows[0].DataBoundItem;
+            return _dgvTrees.CurrentRow?.DataBoundItem;
         }
 
         private void ShowSelectedTreeDetail()
         {
             if (_rtbTreeDetail is null || _picTreeSprite is null) return;
-            var item = _dgvTrees.CurrentRow?.DataBoundItem;
+            var item = GetSelectedTreeItem();
             if (item is LandmarkLiveEntry live)
             {
                 _picTreeSprite.Image = live.Species != 0
@@ -2413,18 +2463,42 @@ namespace PLAShinyWarper
 
                 var sb = new StringBuilder();
                 sb.AppendLine($"=== {(live.IsShiny ? live.ShinyTag + " " : "")}{live.SpeciesDisplay} ===");
-                sb.AppendLine($"State:     {live.StateText} (roll {live.ActivationRoll} < {live.ActivationRate})");
-                sb.AppendLine($"Type:      {live.Kind}");
-                sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
-                sb.AppendLine($"Coords:    {live.CoordsText}");
-                sb.AppendLine($"Hash:      {live.HashHex}");
-                sb.AppendLine($"Seed:      {live.SeedHex}");
-                sb.AppendLine($"EC:        0x{live.EC:X8} | PID: 0x{live.PID:X8} (Xor {live.ShinyXor})");
-                sb.AppendLine($"Rolls:     {live.RollsText}");
-                sb.AppendLine($"IVs:       {live.IVString}");
-                sb.AppendLine($"Nature:    {live.NatureName} | Gender: {live.GenderText} | Ability: {live.Ability}");
-                if (live.NextShinyAdvance >= 0)
-                    sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                if (!live.CanEncounter)
+                {
+                    sb.AppendLine("State:     Item Only (cannot shake / no Pokémon encounter)");
+                    sb.AppendLine($"Type:      {live.Kind}");
+                    sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                    sb.AppendLine($"Coords:    {live.CoordsText}");
+                    sb.AppendLine($"Hash:      {live.HashHex}");
+                    sb.AppendLine($"Seed:      {live.SeedHex}");
+                }
+                else if (live.IsSparkling)
+                {
+                    sb.AppendLine($"State:     SPARKLING (rare roll {live.RareRoll} < {live.RareRate}% — rare item drop, cannot shake)");
+                    sb.AppendLine($"Type:      {live.Kind}");
+                    sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                    sb.AppendLine($"Coords:    {live.CoordsText}");
+                    sb.AppendLine($"Hash:      {live.HashHex}");
+                    sb.AppendLine($"Seed:      {live.SeedHex}");
+                    if (live.NextShinyAdvance >= 0)
+                        sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                }
+                else
+                {
+                    string rareNote = live.RareRate > 0 ? $"rare roll {live.RareRoll} >= {live.RareRate}%, " : "";
+                    sb.AppendLine($"State:     {live.StateText} ({rareNote}act roll {live.ActivationRoll} {(live.IsArmed ? "<" : ">=")} {live.ActivationRate}%)");
+                    sb.AppendLine($"Type:      {live.Kind}");
+                    sb.AppendLine($"ID:        {live.Identifier} (Slot #{live.SlotIndex})");
+                    sb.AppendLine($"Coords:    {live.CoordsText}");
+                    sb.AppendLine($"Hash:      {live.HashHex}");
+                    sb.AppendLine($"Seed:      {live.SeedHex}");
+                    sb.AppendLine($"EC:        0x{live.EC:X8} | PID: 0x{live.PID:X8} (Xor {live.ShinyXor})");
+                    sb.AppendLine($"Rolls:     {live.RollsText}");
+                    sb.AppendLine($"IVs:       {live.IVString}");
+                    sb.AppendLine($"Nature:    {live.NatureName} | Gender: {live.GenderText} | Ability: {live.Ability}");
+                    if (live.NextShinyAdvance >= 0)
+                        sb.AppendLine($"Next ★:    Adv +{live.NextShinyAdvance} -> {live.NextShinySummary}");
+                }
                 sb.AppendLine();
                 sb.AppendLine(live.Extra);
                 if (live.CatalogNode is { } node && node.HasEncounter)
@@ -2445,6 +2519,8 @@ namespace PLAShinyWarper
                 sb.AppendLine($"Coords:    {node.CoordsText}");
                 sb.AppendLine($"Table:     {(string.IsNullOrEmpty(node.EncounterTableName) ? "(Item only)" : node.EncounterTableName)}");
                 sb.AppendLine($"Act Rate:  {node.RateText}");
+                if (node.RareRate > 0)
+                    sb.AppendLine($"Rare Rate: {node.RareRate}% (Sparkling)");
                 sb.AppendLine($"Field01:   {node.HashHex}");
                 sb.AppendLine($"Rewards:   {node.RewardSummary}");
                 sb.AppendLine();
@@ -2482,9 +2558,10 @@ namespace PLAShinyWarper
                     msg => SafeInvoke(() => _lblTreeStatus.Text = msg));
 
                 _treeLiveEntries = entries;
-                int shaking = entries.Count(e => e.IsArmed);
-                int shiny = entries.Count(e => e.IsShiny);
-                int shakingShiny = entries.Count(e => e.IsArmed && e.IsShiny);
+                int encNodes = entries.Count(e => e.CanEncounter);
+                int shaking = entries.Count(e => e.CanEncounter && e.IsArmed);
+                int shiny = entries.Count(e => e.CanEncounter && e.IsShiny);
+                int shakingShiny = entries.Count(e => e.CanEncounter && e.IsArmed && e.IsShiny);
                 int mapped = entries.Count(e => e.HasCoords);
 
                 _updatingTreeFilters = true;
@@ -2493,7 +2570,7 @@ namespace PLAShinyWarper
                 RebuildTreeSpeciesFilter();
                 RefreshTreeGrid();
 
-                _lblTreeStatus.Text = $"RAM 0x{addr:X}: {entries.Count} nodes | {shaking} shaking | {shiny} shiny ({shakingShiny} shaking ★) | {mapped} mapped.";
+                _lblTreeStatus.Text = $"RAM 0x{addr:X}: {encNodes} encounter nodes ({entries.Count} total) | {shaking} shaking | {shiny} shiny ({shakingShiny} shaking ★) | {mapped} mapped.";
 
                 var hit = entries.FirstOrDefault(e => e.IsArmed && e.IsShiny);
                 if (hit is not null && hit.HasCoords)
@@ -2528,9 +2605,10 @@ namespace PLAShinyWarper
                 int maxAdv = (int)_numTreeMaxAdv.Value;
                 _treeLiveEntries = LandmarkScanner.LoadFromSaveFile(ofd.FileName, CurrentArea, lookahead, maxAdv);
 
-                int shaking = _treeLiveEntries.Count(e => e.IsArmed);
-                int shiny = _treeLiveEntries.Count(e => e.IsShiny);
-                int shakingShiny = _treeLiveEntries.Count(e => e.IsArmed && e.IsShiny);
+                int encNodes = _treeLiveEntries.Count(e => e.CanEncounter);
+                int shaking = _treeLiveEntries.Count(e => e.CanEncounter && e.IsArmed);
+                int shiny = _treeLiveEntries.Count(e => e.CanEncounter && e.IsShiny);
+                int shakingShiny = _treeLiveEntries.Count(e => e.CanEncounter && e.IsArmed && e.IsShiny);
                 int mapped = _treeLiveEntries.Count(e => e.HasCoords);
 
                 _updatingTreeFilters = true;
@@ -2539,7 +2617,7 @@ namespace PLAShinyWarper
                 RebuildTreeSpeciesFilter();
                 RefreshTreeGrid();
 
-                _lblTreeStatus.Text = $"Save loaded: {_treeLiveEntries.Count} nodes | {shaking} shaking | {shiny} shiny ({shakingShiny} shaking ★) | {mapped} mapped.";
+                _lblTreeStatus.Text = $"Save loaded: {encNodes} encounter nodes ({_treeLiveEntries.Count} total) | {shaking} shaking | {shiny} shiny ({shakingShiny} shaking ★) | {mapped} mapped.";
             }
             catch (Exception ex)
             {
@@ -2578,7 +2656,7 @@ namespace PLAShinyWarper
         private async Task TeleportSelectedTreeAsync()
         {
             if (!EnsureConnected()) return;
-            var item = _dgvTrees.CurrentRow?.DataBoundItem;
+            var item = GetSelectedTreeItem();
             if (item is LandmarkLiveEntry live)
             {
                 if (!live.HasCoords)

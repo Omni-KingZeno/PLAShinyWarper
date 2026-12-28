@@ -16,6 +16,7 @@ public sealed class LandmarkNode
     public string Kind { get; init; } = "Tree"; // Tree, Crystal, Box, Snow, ItemOnly
     public Vector3 Position { get; init; }
     public int ActivationRate { get; init; }
+    public int RareRate { get; init; }
     public int ItemRewardMin { get; init; }
     public int ItemRewardMax { get; init; }
     public string RewardSummary { get; init; } = "";
@@ -45,6 +46,10 @@ public sealed class LandmarkLiveEntry
     public bool HasCoords { get; init; }
     public int ActivationRate { get; init; } = 10;
     public int ActivationRoll { get; init; }
+    public int RareRate { get; init; }
+    public int RareRoll { get; init; } = -1;
+    public bool IsSparkling { get; init; }
+    public bool CanEncounter { get; init; } = true;
     public bool IsArmed { get; init; }
     public ushort Species { get; init; }
     public string SpeciesName { get; init; } = "";
@@ -66,11 +71,15 @@ public sealed class LandmarkLiveEntry
     public LandmarkNode? CatalogNode { get; init; }
 
     public string ShinyTag => !IsShiny ? "" : IsSquareShiny ? "■" : "★";
-    public string StateText => IsArmed ? "SHAKING" : "Idle";
-    public string SpeciesDisplay => Species != 0
-        ? $"{(IsAlpha ? "α-" : "")}{SpeciesName}"
-        : (string.IsNullOrEmpty(Kind) ? "Unmapped" : $"Unmapped ({Kind})");
-    public string IVString => $"{IVs[0]:00}/{IVs[1]:00}/{IVs[2]:00}/{IVs[3]:00}/{IVs[4]:00}/{IVs[5]:00}";
+    public string StateText => !CanEncounter ? "Item Only" : IsSparkling ? "SPARKLING" : IsArmed ? "SHAKING" : "Idle";
+    public string SpeciesDisplay => !CanEncounter
+        ? "(Item Only)"
+        : IsSparkling
+            ? "(Sparkling - Rare Item)"
+            : Species != 0
+                ? $"{(IsAlpha ? "α-" : "")}{SpeciesName}"
+                : (string.IsNullOrEmpty(Kind) ? "Unmapped" : $"Unmapped ({Kind})");
+    public string IVString => CanEncounter && !IsSparkling ? $"{IVs[0]:00}/{IVs[1]:00}/{IVs[2]:00}/{IVs[3]:00}/{IVs[4]:00}/{IVs[5]:00}" : "-";
     public string RollsText => RollCountAllowed > 0 ? $"{RollCountUsed}/{RollCountAllowed}" : "-";
     public string CoordsText => HasCoords ? Position.ToDisplayString() : "(non-catalog / sub-area)";
     public string HashHex => $"0x{LandmarkHash:X16}";
@@ -321,14 +330,19 @@ public static class LandmarkScanner
 
                     savedHashes.TryGetValue($"{areaKey}|{id}", out ulong field01Hash);
                     bool hasEnc = encHash is not (0 or SentinelEmpty) && rawSlots.Count > 0;
+                    string kind = ClassifyKind(tableName, hasEnc);
+                    int rareRate = val.TryGetProperty("rareRate", out var rrEl) && rrEl.TryGetInt32(out int rr)
+                        ? rr
+                        : (kind is "Crystal" or "Box" ? 5 : 0);
 
                     list.Add(new LandmarkNode
                     {
                         Area = area,
                         Identifier = id,
-                        Kind = ClassifyKind(tableName, hasEnc),
+                        Kind = kind,
                         Position = new Vector3(x, y, z),
                         ActivationRate = actRate,
+                        RareRate = rareRate,
                         ItemRewardMin = rMin,
                         ItemRewardMax = rMax,
                         RewardSummary = rewards.Count > 0 ? $"{rMin}-{rMax}: " + string.Join(", ", rewards) : "-",
@@ -542,6 +556,9 @@ public static class LandmarkScanner
     private static bool IsSentinel(ulong value)
         => value == SentinelZero || value == SentinelMax || value == SentinelEmpty;
 
+    private static bool IsHighEntropySeed(ulong s)
+        => !IsSentinel(s) && (s >> 48) != 0;
+
     private static bool IsPaddingPair(ulong h, ulong s)
         => (h == SentinelEmpty && (s == SentinelMax || s == SentinelZero))
            || (h == SentinelZero && s == SentinelZero)
@@ -556,6 +573,7 @@ public static class LandmarkScanner
         int knownMatches = 0;
         int validPairs = 0;
         int paddingPairs = 0;
+        int highEntropySeeds = 0;
 
         for (int k = 0; k < pairs; k++)
         {
@@ -570,15 +588,20 @@ public static class LandmarkScanner
             if (!IsSentinel(h) && !IsSentinel(s) && h > 0x01000000UL && s > 0x1000UL)
             {
                 validPairs++;
+                if (IsHighEntropySeed(s))
+                    highEntropySeeds++;
                 if (knownHashes is not null && knownHashes.Contains(h))
                     knownMatches++;
             }
         }
 
+        if (paddingPairs < 20 || highEntropySeeds < Math.Max(4, validPairs / 2))
+            return false;
+
         if (knownHashes is not null && knownHashes.Count > 0 && knownMatches >= 4)
             return true;
 
-        return validPairs >= 40 && paddingPairs >= 20 && (validPairs + paddingPairs) >= (int)(pairs * 0.90);
+        return validPairs >= 40 && (validPairs + paddingPairs) >= (int)(pairs * 0.90);
     }
 
     public static int FindLandmarkBlockOffsetInChunk(ReadOnlySpan<byte> chunk, IReadOnlySet<ulong>? knownHashes = null)
@@ -598,19 +621,28 @@ public static class LandmarkScanner
                     continue;
                 int hits = 0;
                 int valid = 0;
+                int paddingPairs = 0;
+                int highEntropy = 0;
                 int checkPairs = Math.Min(PLAOffsets.LandmarkPairCount, (len - off) / 16);
                 for (int k = 0; k < checkPairs; k++)
                 {
                     ulong ph = BinaryPrimitives.ReadUInt64LittleEndian(chunk.Slice(off + k * 16, 8));
                     ulong ps = BinaryPrimitives.ReadUInt64LittleEndian(chunk.Slice(off + k * 16 + 8, 8));
+                    if (IsPaddingPair(ph, ps))
+                    {
+                        paddingPairs++;
+                        continue;
+                    }
                     if (!IsSentinel(ph) && !IsSentinel(ps) && ps != 0)
                     {
                         valid++;
+                        if (IsHighEntropySeed(ps))
+                            highEntropy++;
                         if (knownHashes.Contains(ph))
                             hits++;
                     }
                 }
-                if (hits >= 4 && valid >= 10)
+                if (hits >= 4 && valid >= 10 && paddingPairs >= 20 && highEntropy >= Math.Max(4, valid / 2))
                 {
                     // Walk backwards to the real start of the populated array
                     int start = off;
@@ -618,7 +650,7 @@ public static class LandmarkScanner
                     {
                         ulong prevH = BinaryPrimitives.ReadUInt64LittleEndian(chunk.Slice(start - 16, 8));
                         ulong prevS = BinaryPrimitives.ReadUInt64LittleEndian(chunk.Slice(start - 8, 8));
-                        if (!IsSentinel(prevH) && !IsSentinel(prevS) && prevH > 0x01000000UL && prevS > 0x1000UL && (off - start) < (PLAOffsets.LandmarkPairCount - 1) * 16)
+                        if (!IsSentinel(prevH) && !IsSentinel(prevS) && prevH > 0x01000000UL && IsHighEntropySeed(prevS) && (off - start) < (PLAOffsets.LandmarkPairCount - 1) * 16)
                             start -= 16;
                         else
                             break;
@@ -803,9 +835,95 @@ public static class LandmarkScanner
                 continue;
 
             nodeByHash.TryGetValue(hash, out var node);
+            bool canEncounter = node is null || node.HasEncounter;
+            if (!canEncounter)
+            {
+                results.Add(new LandmarkLiveEntry
+                {
+                    SlotIndex = k,
+                    LandmarkHash = hash,
+                    Seed = seed,
+                    Identifier = node!.Identifier,
+                    Kind = node.Kind,
+                    TableName = "",
+                    Position = node.Position,
+                    HasCoords = true,
+                    ActivationRate = 0,
+                    ActivationRoll = 0,
+                    CanEncounter = false,
+                    IsArmed = false,
+                    Species = 0,
+                    SpeciesName = "",
+                    IsAlpha = false,
+                    IsShiny = false,
+                    IsSquareShiny = false,
+                    RollCountUsed = 0,
+                    RollCountAllowed = 0,
+                    NatureName = "-",
+                    Gender = 255,
+                    NextShinyAdvance = -1,
+                    NextShinySummary = "",
+                    Extra = $"Item-only node (no Pokémon encounter) | {node.RewardSummary}",
+                    CatalogNode = node,
+                });
+                continue;
+            }
+
             int actRate = node?.ActivationRate ?? 10;
+            int rareRate = node?.RareRate ?? 0;
 
             var rng = new Xoroshiro128Plus(seed);
+            int rareRoll = -1;
+            if (rareRate > 0)
+            {
+                rareRoll = (int)rng.NextInt(100);
+                bool isSparkling = rareRoll < rareRate;
+                if (isSparkling)
+                {
+                    int spkNextShinyAdv = -1;
+                    string spkNextShinySummary = "";
+                    if (computeLookahead && maxLookahead > 0)
+                    {
+                        var (adv, summary) = FindNextShinyAdvance(seed, node, timeKey, weatherKey, maxLookahead);
+                        spkNextShinyAdv = adv;
+                        spkNextShinySummary = summary;
+                    }
+
+                    results.Add(new LandmarkLiveEntry
+                    {
+                        SlotIndex = k,
+                        LandmarkHash = hash,
+                        Seed = seed,
+                        Identifier = node?.Identifier ?? $"Slot #{k}",
+                        Kind = node?.Kind ?? "Tree/Ore",
+                        TableName = node?.EncounterTableName ?? "",
+                        Position = node?.Position ?? new Vector3(0, 0, 0),
+                        HasCoords = node is not null,
+                        ActivationRate = actRate,
+                        ActivationRoll = -1,
+                        RareRate = rareRate,
+                        RareRoll = rareRoll,
+                        IsSparkling = true,
+                        CanEncounter = true,
+                        IsArmed = false,
+                        Species = 0,
+                        SpeciesName = "",
+                        IsAlpha = false,
+                        IsShiny = false,
+                        IsSquareShiny = false,
+                        RollCountUsed = 0,
+                        RollCountAllowed = 0,
+                        NatureName = "-",
+                        Gender = 255,
+                        NextShinyAdvance = spkNextShinyAdv,
+                        NextShinySummary = spkNextShinySummary,
+                        Extra = node is not null ? $"{node.EncounterTableName} | {node.RewardSummary}" : "Sparkling rare-item node",
+                        CatalogNode = node,
+                    });
+                    continue;
+                }
+            }
+
             ulong actRoll = rng.NextInt(100);
             bool isArmed = actRoll < (ulong)actRate;
             ulong slotRaw = rng.Next();
@@ -853,13 +971,9 @@ public static class LandmarkScanner
                     ? $"Non-catalog gimmick (sub-area/item node) — shiny needs Roll {roll.RollCountUsed}/{rolls}"
                     : "Non-catalog gimmick (sub-area or item-only node)";
             }
-            else if (!node!.HasEncounter)
-            {
-                extra = $"Item-only node | {node.RewardSummary}";
-            }
             else
             {
-                extra = $"{node.EncounterTableName} | {node.RewardSummary}";
+                extra = $"{node!.EncounterTableName} | {node.RewardSummary}";
             }
 
             results.Add(new LandmarkLiveEntry
@@ -874,6 +988,10 @@ public static class LandmarkScanner
                 HasCoords = node is not null,
                 ActivationRate = actRate,
                 ActivationRoll = (int)actRoll,
+                RareRate = rareRate,
+                RareRoll = rareRoll,
+                IsSparkling = false,
+                CanEncounter = true,
                 IsArmed = isArmed,
                 Species = species,
                 SpeciesName = spName,
@@ -898,8 +1016,8 @@ public static class LandmarkScanner
 
         results.Sort((a, b) =>
         {
-            int rankA = (a.IsArmed && a.IsShiny) ? 0 : a.IsArmed ? 1 : a.IsShiny ? 2 : 3;
-            int rankB = (b.IsArmed && b.IsShiny) ? 0 : b.IsArmed ? 1 : b.IsShiny ? 2 : 3;
+            int rankA = !a.CanEncounter ? 4 : (a.IsArmed && a.IsShiny) ? 0 : a.IsArmed ? 1 : a.IsShiny ? 2 : 3;
+            int rankB = !b.CanEncounter ? 4 : (b.IsArmed && b.IsShiny) ? 0 : b.IsArmed ? 1 : b.IsShiny ? 2 : 3;
             int c = rankA.CompareTo(rankB);
             return c != 0 ? c : a.SlotIndex.CompareTo(b.SlotIndex);
         });
@@ -915,6 +1033,7 @@ public static class LandmarkScanner
         int maxLookahead)
     {
         int actRate = node?.ActivationRate ?? 10;
+        int rareRate = node?.RareRate ?? 0;
         int rMin = node?.ItemRewardMin ?? 1;
         int rMax = node?.ItemRewardMax ?? 1;
         bool multiItems = node?.MultipleUniqueItems ?? false;
@@ -923,7 +1042,8 @@ public static class LandmarkScanner
         for (int adv = 0; adv <= maxLookahead; adv++)
         {
             var rng = new Xoroshiro128Plus(seed);
-            bool hasEnc = rng.NextInt(100) < (ulong)actRate;
+            bool isSparkling = rareRate > 0 && rng.NextInt(100) < (ulong)rareRate;
+            bool hasEnc = !isSparkling && rng.NextInt(100) < (ulong)actRate;
             if (hasEnc)
             {
                 ulong slotRaw = rng.Next();
