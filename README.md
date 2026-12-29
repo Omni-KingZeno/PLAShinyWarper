@@ -1,5 +1,10 @@
 # PLAShinyWarper
 
+![License](https://img.shields.io/badge/License-AGPLv3-blue.svg)
+![GitHub Downloads (all assets, all releases)](https://img.shields.io/github/downloads/Omni-KingZeno/PLAShinyWarper/total)
+
+## About
+
 A standalone 64-bit Windows (`.NET 10` WinForms) companion application for **Pokémon Legends: Arceus (v1.1.1)** on a modded Nintendo Switch running `sys-botbase` (Wi-Fi) or `usb-botbase` (USB).
 
 Combines live warping (on foot and on all 5 Ride Pokémon), time & weather editing, overworld shiny radar, an interactive 2D Hisui map, Mass Outbreak / Massive Mass Outbreak (MO/MMO) scanning & path permutation (`PermuteMMO`), an automated shiny hunting bot, a 25-preset multi-spawner permuter, a Space-Time Distortion scanner/trigger, an `EtumrepMMO` group seed reverser, a live wild battle viewer, and shaking tree / ore crystal / box landmark scanning into one offline-capable desktop app.
